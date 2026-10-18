@@ -2100,6 +2100,7 @@ dependencies = [
  "hex",
  "hop-invite",
  "hop-net",
+ "hop-transfer",
  "hostname",
  "ipc-channel",
  "iroh",
@@ -2195,6 +2196,16 @@ name = "hop-tap-protocol"
 version = "0.2.29"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "hop-transfer"
+version = "0.9.40"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tempfile",
+ "xxhash-rust",
 ]
 
 [[package]]

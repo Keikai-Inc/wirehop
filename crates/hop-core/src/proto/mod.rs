@@ -644,6 +644,9 @@ pub const DELTA_BLOCK_SIZE: usize = TRANSFER_CHUNK_SIZE;
 
 /// Minimum file size to consider for delta transfer.
 pub const DELTA_MIN_FILE_SIZE: u64 = 64 * 1024;
+// hop-transfer carries the same constants for other users of the algorithm.
+const _: () = assert!(DELTA_BLOCK_SIZE == hop_transfer::DELTA_BLOCK_SIZE);
+const _: () = assert!(DELTA_MIN_FILE_SIZE == hop_transfer::DELTA_MIN_FILE_SIZE);
 
 /// Transfer features version advertised in [`TransferMsg::Capabilities`]. Each
 /// side sends its own and reads the peer's, so both independently compute
@@ -832,20 +835,8 @@ pub struct DirEntry {
     pub mtime: u64,
 }
 
-/// A block signature for delta transfer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BlockSignature {
-    pub index: u32,
-    pub rolling: u32,
-    pub strong: u64,
-}
-
-/// A delta operation: either copy a block from the old file or insert literal bytes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum DeltaOperation {
-    CopyBlock { index: u32 },
-    Literal(Vec<u8>),
-}
+/// Delta-transfer wire types; defined in `hop-transfer`, encoded unchanged.
+pub use hop_transfer::{BlockSignature, DeltaOperation};
 
 /// Compression flag: high bit of the 4-byte length prefix signals zstd-compressed payload.
 const COMPRESS_FLAG: u32 = 0x8000_0000;

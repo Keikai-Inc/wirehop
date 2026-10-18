@@ -1,7 +1,6 @@
 //! File transfer sessions (copy and sync).
 
-pub mod delta;
-pub mod hashing;
+pub use hop_transfer::{delta, hashing};
 pub mod helper;
 pub mod listing;
 pub mod negotiation;

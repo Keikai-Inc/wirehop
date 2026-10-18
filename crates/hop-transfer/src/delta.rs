@@ -14,7 +14,22 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::proto::{BlockSignature, DeltaOperation};
+use serde::{Deserialize, Serialize};
+
+/// A block signature for delta transfer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockSignature {
+    pub index: u32,
+    pub rolling: u32,
+    pub strong: u64,
+}
+
+/// A delta operation: either copy a block from the old file or insert literal bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum DeltaOperation {
+    CopyBlock { index: u32 },
+    Literal(Vec<u8>),
+}
 
 /// Rolling checksum (Adler32-variant) used for fast block matching.
 pub struct RollingChecksum {
