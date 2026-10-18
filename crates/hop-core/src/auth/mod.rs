@@ -2,10 +2,10 @@
 
 use anyhow::{Result, anyhow};
 use iroh::PublicKey;
-use std::collections::HashMap;
+
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::config::{PeerRole, PeersStore};
 use crate::invite::PendingInvitesStore;
@@ -19,62 +19,23 @@ static INVITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// Per-remote-node budget for invite attempts. The invite path is the only
 /// thing an unauthorized node can make this host do work for, so it is
-/// metered before any store is touched: a burst of [`AUTH_BURST`] attempts,
-/// refilling at [`AUTH_REFILL_PER_SEC`], and a [`AUTH_BAN`] cool-off once the
-/// budget is spent. Keyed by node id (the QUIC handshake already proved it).
-struct AuthBucket {
-    tokens: f64,
-    last: Instant,
-    banned_until: Option<Instant>,
-}
+/// metered before any store is touched: a burst of 5 attempts, refilling at 5
+/// per minute, and a 60 s cool-off once spent ([`hop_invite::AttemptLimiter`]'s
+/// defaults). Keyed by node id (the QUIC handshake already proved it).
+type AuthLimiter = hop_invite::AttemptLimiter<PublicKey>;
 
-const AUTH_BURST: f64 = 5.0;
-const AUTH_REFILL_PER_SEC: f64 = 1.0 / 12.0; // 5 per minute sustained
-const AUTH_BAN: Duration = Duration::from_secs(60);
-const AUTH_IDLE_FORGET: Duration = Duration::from_secs(10 * 60);
-
-static AUTH_LIMITER: LazyLock<Mutex<HashMap<PublicKey, AuthBucket>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static AUTH_LIMITER: LazyLock<Mutex<AuthLimiter>> = LazyLock::new(|| Mutex::new(AuthLimiter::default()));
 
 /// Spend one invite attempt for `remote`. `false` means the attempt must be
 /// refused without looking at the invite store.
 pub fn auth_attempt_allowed(remote: &PublicKey) -> bool {
-    let mut map = AUTH_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
-    auth_attempt_allowed_at(&mut map, remote, Instant::now())
+    let mut limiter = AUTH_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
+    limiter.allow(remote, Instant::now())
 }
 
-fn auth_attempt_allowed_at(
-    map: &mut HashMap<PublicKey, AuthBucket>,
-    remote: &PublicKey,
-    now: Instant,
-) -> bool {
-    // Forget nodes that have been quiet; keeps the map bounded under churn.
-    map.retain(|_, b| now.duration_since(b.last) < AUTH_IDLE_FORGET || b.banned_until.is_some_and(|t| t > now));
-    let bucket = map.entry(*remote).or_insert(AuthBucket {
-        tokens: AUTH_BURST,
-        last: now,
-        banned_until: None,
-    });
-    if let Some(until) = bucket.banned_until {
-        if until > now {
-            bucket.last = now;
-            return false;
-        }
-        // The ban is over: one attempt, and no refill credit for time served.
-        bucket.banned_until = None;
-        bucket.tokens = 1.0;
-        bucket.last = now;
-    }
-    let elapsed = now.duration_since(bucket.last).as_secs_f64();
-    bucket.tokens = (bucket.tokens + elapsed * AUTH_REFILL_PER_SEC).min(AUTH_BURST);
-    bucket.last = now;
-    if bucket.tokens >= 1.0 {
-        bucket.tokens -= 1.0;
-        true
-    } else {
-        bucket.banned_until = Some(now + AUTH_BAN);
-        false
-    }
+#[cfg(test)]
+fn auth_attempt_allowed_at(limiter: &mut AuthLimiter, remote: &PublicKey, now: Instant) -> bool {
+    limiter.allow(remote, now)
 }
 
 /// Tell the client how auth went. hop/4 clients get the full grant; older
@@ -455,6 +416,7 @@ pub async fn authenticate_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use crate::sandbox::SandboxPolicy;
 
     fn node(n: u8) -> PublicKey {
@@ -463,7 +425,7 @@ mod tests {
 
     #[test]
     fn limiter_allows_burst_then_bans_then_recovers() {
-        let mut map = HashMap::new();
+        let mut map = AuthLimiter::default();
         let t0 = Instant::now();
         let a = node(1);
         for _ in 0..5 {
@@ -477,7 +439,7 @@ mod tests {
 
     #[test]
     fn limiter_is_per_node() {
-        let mut map = HashMap::new();
+        let mut map = AuthLimiter::default();
         let t0 = Instant::now();
         let (a, b) = (node(1), node(2));
         for _ in 0..6 {
@@ -489,7 +451,7 @@ mod tests {
 
     #[test]
     fn limiter_refills_over_time() {
-        let mut map = HashMap::new();
+        let mut map = AuthLimiter::default();
         let t0 = Instant::now();
         let a = node(3);
         for _ in 0..5 {

@@ -1,14 +1,14 @@
 //! Invite token generation and verification.
 
-use anyhow::{Context, Result};
-use argon2::{Argon2, PasswordHash, PasswordVerifier};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
+use anyhow::Result;
 use iroh::PublicKey;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
+
+pub use hop_invite::{hash_secret, short_id_for_secret};
+#[cfg(test)]
+use hop_invite::{secret_matches, sha256_hex};
 
 use crate::config::PeerRole;
 use crate::sandbox::SandboxPolicy;
@@ -122,25 +122,15 @@ fn sandbox_is_unrestricted(policy: &SandboxPolicy) -> bool {
     !policy.is_restricted()
 }
 
-/// A pending invite stored on the host side.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingInvite {
-    /// Hash of the secret: `sha256:<hex>` (hop/4+). Entries written by older
-    /// binaries hold a `$argon2id$…` PHC string and are still verified until
-    /// they expire. The secret is 256 bits of CSPRNG output, so a fast hash is
-    /// the right tool; Argon2 only made every bogus attempt cost the host
-    /// ~19 MiB and tens of milliseconds.
-    pub secret_hash: String,
-    /// Short id for `hop invite list` / `revoke`: the first 8 hex chars of
-    /// sha256(secret). Empty for entries written by older binaries.
-    #[serde(default)]
-    pub id: String,
+/// What a pending invite grants, stored with its verifier (see
+/// [`hop_invite::Pending`], which flattens this into the same JSON object as
+/// `secret_hash`, `id`, `created_at`, `max_uses`, `uses`, `expiry_secs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InviteMeta {
     /// Capability tier recorded at mint time. Decides what the host grants
     /// after the secret verifies (see [`grant_for_tier`]).
     #[serde(default)]
     pub tier: InviteTier,
-    /// Unix timestamp when the invite was created.
-    pub created_at: u64,
     /// Unix username the invited peer will log in as.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
@@ -153,116 +143,71 @@ pub struct PendingInvite {
     /// Sandbox restrictions for this invite.
     #[serde(default)]
     pub sandbox: SandboxPolicy,
-    /// Max redemptions before the invite is removed. `None` = single-use (the
-    /// default; back-compatible). `Some(n)` = reusable up to `n` times — one
-    /// token N hosts redeem to join the warren (the warren-first "fleet invite").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_uses: Option<u32>,
-    /// Redemptions so far (for a reusable invite).
-    #[serde(default)]
-    pub uses: u32,
-    /// Per-invite lifetime in seconds. `0` = governed only by the caller's
-    /// global prune age (legacy single-use behavior).
-    #[serde(default)]
-    pub expiry_secs: u64,
 }
 
+/// A pending invite stored on the host side. Derefs to [`InviteMeta`].
+pub type PendingInvite = hop_invite::Pending<InviteMeta>;
+
+/// `pending_invites.json`. Derefs to the generic [`hop_invite::PendingStore`]
+/// (`store.invites`, `prune_expired`); adds hop's file location, permissions,
+/// listing and error wording.
 #[derive(Debug, Default, Serialize, Deserialize)]
-pub struct PendingInvitesStore {
-    pub invites: Vec<PendingInvite>,
+#[serde(transparent)]
+pub struct PendingInvitesStore(hop_invite::PendingStore<InviteMeta>);
+
+impl Deref for PendingInvitesStore {
+    type Target = hop_invite::PendingStore<InviteMeta>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for PendingInvitesStore {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl PendingInvitesStore {
     pub fn load(config_dir: &Path) -> Result<Self> {
-        let path = config_dir.join("pending_invites.json");
-        if path.exists() {
-            let data = std::fs::read_to_string(&path)?;
-            Ok(serde_json::from_str(&data)?)
-        } else {
-            Ok(Self::default())
-        }
+        Ok(Self(hop_invite::PendingStore::load(&config_dir.join("pending_invites.json"))?))
     }
 
     pub fn save(&self, config_dir: &Path) -> Result<()> {
         let path = config_dir.join("pending_invites.json");
-        let data = serde_json::to_string_pretty(self)?;
-        crate::config::write_shared_file(&path, &data)?;
+        crate::config::write_shared_file(&path, &self.0.to_json()?)?;
         Ok(())
-    }
-
-    /// Remove expired invites. An invite with its own `expiry_secs` is judged by
-    /// that; legacy invites (`expiry_secs == 0`) fall back to `default_max_age`.
-    pub fn prune_expired(&mut self, default_max_age: u64) {
-        let now = unix_now();
-        self.invites.retain(|inv| {
-            let limit = if inv.expiry_secs > 0 { inv.expiry_secs } else { default_max_age };
-            now.saturating_sub(inv.created_at) < limit
-        });
     }
 
     /// Try to redeem an invite by its secret. Single-use invites are removed on
     /// redemption; reusable invites (`max_uses`) increment a counter and are
     /// removed once exhausted. A past-expiry invite is removed and not honored.
     pub fn try_consume(&mut self, client_secret: &[u8]) -> Option<ConsumedInvite> {
-        let client_secret_str = match std::str::from_utf8(client_secret) {
-            Ok(s) => s,
-            Err(_) => return None,
-        };
-
-        // One SHA-256 per attempt, compared against every pending entry in
-        // constant time. Legacy Argon2 entries are verified the slow way.
-        let presented_sha = sha256_hex(client_secret_str.as_bytes());
-        let idx = self
-            .invites
-            .iter()
-            .position(|inv| secret_matches(&inv.secret_hash, client_secret_str, &presented_sha))?;
-
-        // Reject (and drop) an expired invite before honoring it.
-        let now = unix_now();
-        let expiry = self.invites[idx].expiry_secs;
-        if expiry > 0 && now.saturating_sub(self.invites[idx].created_at) >= expiry {
-            self.invites.remove(idx);
-            return None;
-        }
-
-        let inv = &mut self.invites[idx];
-        let consumed = ConsumedInvite {
-            id: inv.id.clone(),
-            username: inv.username.clone(),
-            role: inv.role.clone(),
-            role_name: inv.role_name.clone(),
-            sandbox: inv.sandbox.clone(),
-            tier: inv.tier,
-        };
-        inv.uses += 1;
-        // Single-use (max_uses None) is removed immediately; reusable is removed
-        // once it reaches its cap.
-        let exhausted = inv.max_uses.map(|max| inv.uses >= max).unwrap_or(true);
-        if exhausted {
-            self.invites.remove(idx);
-        }
-        Some(consumed)
+        let c = self.0.try_consume(client_secret)?;
+        Some(ConsumedInvite {
+            id: c.id,
+            username: c.payload.username,
+            role: c.payload.role,
+            role_name: c.payload.role_name,
+            sandbox: c.payload.sandbox,
+            tier: c.payload.tier,
+        })
     }
-}
 
-impl PendingInvitesStore {
     /// Pending invites as the operator sees them (`hop invite list`). Never
     /// includes the secret or its hash.
     pub fn list(&self, default_max_age: u64) -> Vec<PendingInviteInfo> {
         self.invites
             .iter()
-            .map(|inv| {
-                let limit = if inv.expiry_secs > 0 { inv.expiry_secs } else { default_max_age };
-                PendingInviteInfo {
-                    id: inv.id.clone(),
-                    created_at: inv.created_at,
-                    expires_at: inv.created_at.saturating_add(limit),
-                    tier: inv.tier,
-                    role_name: inv.role_name.clone(),
-                    username: inv.username.clone(),
-                    uses: inv.uses,
-                    max_uses: inv.max_uses,
-                }
+            .map(|inv| PendingInviteInfo {
+                id: inv.id.clone(),
+                created_at: inv.created_at,
+                expires_at: inv.expires_at(default_max_age),
+                tier: inv.tier,
+                role_name: inv.role_name.clone(),
+                username: inv.username.clone(),
+                uses: inv.uses,
+                max_uses: inv.max_uses,
             })
             .collect()
     }
@@ -270,19 +215,16 @@ impl PendingInvitesStore {
     /// Revoke one pending invite by id or unambiguous id prefix. Returns the
     /// full id that was removed.
     pub fn revoke(&mut self, id_prefix: &str) -> Result<String> {
-        anyhow::ensure!(!id_prefix.is_empty(), "invite id is empty");
-        let matches: Vec<usize> = self
-            .invites
-            .iter()
-            .enumerate()
-            .filter(|(_, inv)| !inv.id.is_empty() && inv.id.starts_with(id_prefix))
-            .map(|(i, _)| i)
-            .collect();
-        match matches.as_slice() {
-            [] => anyhow::bail!("no pending invite matches '{id_prefix}' (see `hop invite list`)"),
-            [i] => Ok(self.invites.remove(*i).id),
-            _ => anyhow::bail!("'{id_prefix}' matches {} pending invites; give more characters", matches.len()),
-        }
+        use hop_invite::store::RevokeError;
+        self.0.revoke(id_prefix).map_err(|e| match e {
+            RevokeError::Empty => anyhow::anyhow!("invite id is empty"),
+            RevokeError::NoMatch => {
+                anyhow::anyhow!("no pending invite matches '{id_prefix}' (see `hop invite list`)")
+            }
+            RevokeError::Ambiguous(n) => {
+                anyhow::anyhow!("'{id_prefix}' matches {n} pending invites; give more characters")
+            }
+        })
     }
 }
 
@@ -309,49 +251,6 @@ pub struct ConsumedInvite {
     pub sandbox: SandboxPolicy,
     /// Tier recorded at mint time; decides the post-auth grant.
     pub tier: InviteTier,
-}
-
-const SHA256_PREFIX: &str = "sha256:";
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(Sha256::digest(data))
-}
-
-/// Storage form of a secret: `sha256:<hex>`.
-pub fn hash_secret(secret_hex: &str) -> String {
-    format!("{SHA256_PREFIX}{}", sha256_hex(secret_hex.as_bytes()))
-}
-
-/// The short id an operator sees for an invite: first 8 hex chars of sha256(secret).
-pub fn short_id_for_secret(secret_hex: &str) -> String {
-    sha256_hex(secret_hex.as_bytes())[..8].to_string()
-}
-
-/// Constant-time equality for equal-length byte strings.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Does `presented` match a stored hash? `presented_sha` is sha256(presented)
-/// in hex, computed once per attempt by the caller.
-fn secret_matches(stored: &str, presented: &str, presented_sha: &str) -> bool {
-    if let Some(h) = stored.strip_prefix(SHA256_PREFIX) {
-        return ct_eq(h.as_bytes(), presented_sha.as_bytes());
-    }
-    if stored.starts_with("$argon2") {
-        // Written by a pre-hop/4 binary; such entries expire within their TTL.
-        if let Ok(ph) = PasswordHash::new(stored) {
-            return Argon2::default().verify_password(presented.as_bytes(), &ph).is_ok();
-        }
-    }
-    false
 }
 
 /// The tier a `hop invite` gets when none is asked for: a warren node if this
@@ -581,29 +480,17 @@ pub fn generate_invite_with_tier(
         crate::unix_user::validate_username(name)?;
     }
 
-    // Generate 32 bytes of random secret
-    let mut secret_bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut secret_bytes);
-    let secret_hex = hex::encode(secret_bytes);
-
-    let secret_hash = hash_secret(&secret_hex);
-    let id = short_id_for_secret(&secret_hex);
-    // Store the pending invite
+    // Store the pending invite (verifier only); the secret goes in the token.
     let mut store = PendingInvitesStore::load(config_dir)?;
     store.prune_expired(expiry_secs);
-    store.invites.push(PendingInvite {
-        secret_hash,
-        id,
+    let meta = InviteMeta {
         tier,
-        created_at: unix_now(),
         username: username.map(String::from),
         role: role.clone(),
         role_name: role_name.clone(),
         sandbox: sandbox.clone(),
-        max_uses,
-        uses: 0,
-        expiry_secs,
-    });
+    };
+    let secret_hex = store.mint(meta, expiry_secs, max_uses);
     store.save(config_dir)?;
 
     // Build the token: only what the client needs to dial the host and prove
@@ -624,26 +511,17 @@ pub fn generate_invite_with_tier(
         tier,
         founder_author: None,
     };
-    let json = serde_json::to_string(&token)?;
-    let encoded = URL_SAFE_NO_PAD.encode(json.as_bytes());
-
-    Ok(encoded)
+    encode_invite(&token)
 }
 
 /// Encode an `InviteToken` back into its base64url-JSON string form.
 pub fn encode_invite(token: &InviteToken) -> Result<String> {
-    let json = serde_json::to_string(token)?;
-    Ok(URL_SAFE_NO_PAD.encode(json.as_bytes()))
+    hop_invite::encode_token(token)
 }
 
 /// Decode an invite token string back into its parts.
 pub fn decode_invite(token: &str) -> Result<InviteToken> {
-    let json_bytes = URL_SAFE_NO_PAD
-        .decode(token)
-        .context("Invalid invite token encoding")?;
-    let invite: InviteToken =
-        serde_json::from_slice(&json_bytes).context("Invalid invite token format")?;
-    Ok(invite)
+    hop_invite::decode_token(token)
 }
 
 /// Check if a string looks like an invite token (base64url) vs a NodeId (hex).
@@ -656,12 +534,9 @@ pub fn is_invite_token(target: &str) -> bool {
     decode_invite(target).is_ok()
 }
 
+#[cfg(test)]
 fn unix_now() -> u64 {
-    use std::time::SystemTime;
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    hop_invite::unix_now()
 }
 
 #[cfg(test)]
@@ -921,36 +796,26 @@ mod tests {
 
     #[test]
     fn prune_expired_removes_old_invites() {
-        let mut store = PendingInvitesStore {
-            invites: vec![
-                PendingInvite {
+        let mut store = PendingInvitesStore(hop_invite::PendingStore { invites: vec![
+                hop_invite::Pending {
                     secret_hash: "old".into(),
                     id: String::new(),
-                    tier: InviteTier::Client,
                     created_at: 1000,
-                    username: None,
-                    role: PeerRole::Peer,
-                    role_name: None,
-                    sandbox: SandboxPolicy::default(),
                     max_uses: None,
                     uses: 0,
                     expiry_secs: 0,
+                    payload: InviteMeta { role: PeerRole::Peer, ..Default::default() },
                 },
-                PendingInvite {
+                hop_invite::Pending {
                     secret_hash: "new".into(),
                     id: String::new(),
-                    tier: InviteTier::Client,
                     created_at: unix_now(),
-                    username: None,
-                    role: PeerRole::Creator,
-                    role_name: None,
-                    sandbox: SandboxPolicy::default(),
                     max_uses: None,
                     uses: 0,
                     expiry_secs: 0,
+                    payload: InviteMeta { role: PeerRole::Creator, ..Default::default() },
                 },
-            ],
-        };
+        ] });
         store.prune_expired(60); // 60-second expiry
         assert_eq!(store.invites.len(), 1);
         assert_eq!(store.invites[0].role, PeerRole::Creator);
@@ -979,7 +844,7 @@ mod tests {
         assert!(decoded.host_name.is_none(), "host name is delivered after auth");
         assert_eq!(decoded.tier, InviteTier::Node, "default tier on a warren host");
         assert_eq!(decoded.relay_url.as_deref(), Some("https://relay.example"));
-        let raw = String::from_utf8(URL_SAFE_NO_PAD.decode(&token).unwrap()).unwrap();
+        let raw = String::from_utf8({ use base64::Engine; base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&token) }.unwrap()).unwrap();
         assert!(!raw.contains("TICKET"), "raw token must not contain either ticket: {raw}");
         // The pending entry remembers everything the token no longer says.
         let store = PendingInvitesStore::load(dir.path()).unwrap();
@@ -1014,7 +879,7 @@ mod tests {
 
     #[test]
     fn sha256_entries_verify_and_legacy_argon2_entries_still_verify() {
-        use argon2::PasswordHasher;
+        use argon2::{Argon2, PasswordHasher};
         let secret = "deadbeefcafebabe";
         let sha = hash_secret(secret);
         let presented_sha = sha256_hex(secret.as_bytes());

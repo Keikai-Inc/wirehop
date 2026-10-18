@@ -1,0 +1,24 @@
+[package]
+name = "hop-invite"
+description = "Single-use, expiring invite secrets: pending store, verifier hashing, attempt metering, token codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Verify `$argon2id$…` verifiers written by hop binaries before hop/4.
+legacy-argon2 = ["dep:argon2"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true
+base64.workspace = true
+argon2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
