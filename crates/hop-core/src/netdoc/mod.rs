@@ -20,14 +20,12 @@ use futures_lite::StreamExt;
 use iroh::Endpoint;
 use iroh::EndpointAddr;
 use iroh::protocol::Router;
-use iroh_blobs::BlobsProtocol;
 use iroh_blobs::store::fs::FsStore;
 use iroh_docs::api::Doc;
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::protocol::Docs;
 use iroh_docs::store::Query;
 use iroh_docs::{AuthorId, DocTicket, NamespaceId};
-use iroh_gossip::net::Gossip;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Peer;
@@ -404,19 +402,9 @@ impl NetDoc {
         std::fs::create_dir_all(store_dir)
             .with_context(|| format!("creating netdoc store dir {}", store_dir.display()))?;
 
-        let fs_store = FsStore::load(store_dir.join("blobs"))
-            .await
-            .context("loading blobs store")?;
-        let blobs = (*fs_store).clone();
-
-        let gossip = Gossip::builder().spawn(endpoint.clone());
-
-        let docs = Docs::persistent(store_dir.to_path_buf())
-            .spawn(endpoint.clone(), blobs.clone(), gossip.clone())
-            .await
-            .context("spawning iroh-docs")?;
-
-        let author = docs.author_default().await.context("default author")?;
+        // The generic docs + gossip + blobs stack (hop-doc, shared with Slade).
+        let stack = hop_doc::DocStack::spawn(endpoint.clone(), store_dir).await?;
+        let hop_doc::DocStack { docs, blobs: fs_store, author, .. } = stack.clone();
 
         let federated = matches!(bootstrap, Bootstrap::Import(_));
         let doc = match bootstrap {
@@ -454,10 +442,7 @@ impl NetDoc {
         let vpn_last_rx: crate::vpn::VpnLastRx =
             std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
 
-        let mut builder = Router::builder(endpoint.clone())
-            .accept(iroh_docs::ALPN, docs.clone())
-            .accept(iroh_gossip::ALPN, gossip.clone())
-            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&blobs, None));
+        let mut builder = stack.router();
         // The VPN inbound handler is always registered so peers can establish the
         // hop/vpn/1 path, but it only forwards packets once the TUN slot is set
         // (i.e. the VPN is explicitly enabled). Off by default → no-op. It
@@ -3864,55 +3849,20 @@ impl NetDoc {
         &self,
         entry: &iroh_docs::Entry,
     ) -> Result<Option<T>> {
-        if entry.content_len() == 0 {
-            return Ok(None); // tombstone
-        }
-        let bytes = self
-            .fs_store
-            .get_bytes(entry.content_hash())
-            .await
-            .context("reading entry content from blobs")?;
-        let value = serde_json::from_slice(&bytes).context("deserializing entry value")?;
-        Ok(Some(value))
+        hop_doc::decode_entry(&self.fs_store, entry).await
     }
 
-    /// Collect all live entries under `prefix`, decoded into `T`.
+    /// Collect all live entries under `prefix`, decoded into `T`, honoring only
+    /// entries [`validate_entry`](Self::validate_entry) accepts.
+    ///
+    /// Per-entry resilience (Layer 1): an entry whose blob content hasn't synced
+    /// yet, or a malformed value, is skipped rather than failing the whole read
+    /// (which would empty the roster and black-hole the VPN). Skipping kicks the
+    /// Layer-2 heal now instead of waiting for the 30 s sweep; it is
+    /// rate-limited and a no-op once the content is present.
     async fn list_prefix<T: for<'de> Deserialize<'de>>(&self, prefix: &str) -> Result<Vec<T>> {
-        let query = Query::key_prefix(prefix.as_bytes()).build();
-        let stream = self.doc.get_many(query).await.context("get_many")?;
-        let mut stream = std::pin::pin!(stream);
-        let mut out = Vec::new();
-        while let Some(entry) = stream.next().await {
-            let entry = entry.context("reading entry from stream")?;
-            if !self.validate_entry(entry.key(), entry.author()) {
-                continue;
-            }
-            // Per-entry resilience (Layer 1): a single entry whose blob content
-            // hasn't synced yet (`entity not found`) — or a malformed value — must
-            // NOT fail the whole prefix read. Failing here empties the roster and
-            // black-holes the VPN over one lagging entry; instead skip it (Layer 2
-            // re-fetches missing content) and return everything else.
-            match self.decode_entry::<T>(&entry).await {
-                Ok(Some(value)) => out.push(value),
-                Ok(None) => {} // tombstone
-                Err(e) => {
-                    tracing::warn!(
-                        "netdoc: skipping entry {} under prefix {prefix}: {e:#}",
-                        String::from_utf8_lossy(entry.key())
-                    );
-                    // A roster entry whose blob content didn't land (interrupted
-                    // sync after a peer restart) is exactly what the Layer-2 heal
-                    // re-fetches — kick it NOW (event-driven) instead of waiting for
-                    // the 30s sweep. Without this, egress to a just-restarted peer
-                    // skipped the lagging entry every read but never triggered the
-                    // heal (it only fired on inbound unauth packets, which don't
-                    // arrive during egress) — so recovery waited ~80s for the sweep.
-                    // The heal task is rate-limited (1/s) and a no-op once present.
-                    self.vpn_refresh.notify_one();
-                }
-            }
-        }
-        Ok(out)
+        let validator = |key: &[u8], author: AuthorId| self.validate_entry(key, author);
+        hop_doc::list_prefix(&self.doc, &self.fs_store, prefix, &validator, || self.vpn_refresh.notify_one()).await
     }
 
     /// Validate a replicated entry's author (security-audit C1). Returns whether

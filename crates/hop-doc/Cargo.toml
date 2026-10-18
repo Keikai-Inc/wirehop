@@ -1,0 +1,25 @@
+[package]
+name = "hop-doc"
+description = "Replicated key-value documents on iroh-docs: stack spawn, author-validated reads, tombstones, sync resumption"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+iroh.workspace = true
+iroh-docs.workspace = true
+iroh-gossip.workspace = true
+iroh-blobs.workspace = true
+tokio.workspace = true
+futures-lite.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hop-net.workspace = true
+rand.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

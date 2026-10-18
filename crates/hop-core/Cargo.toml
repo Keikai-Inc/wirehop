@@ -9,6 +9,7 @@ hop-vt.workspace = true
 hop-invite = { workspace = true, features = ["legacy-argon2"] }
 hop-net.workspace = true
 hop-transfer.workspace = true
+hop-doc.workspace = true
 iroh.workspace = true
 # Relay SERVER (the `server` feature) for `hop host --relay` — a member-only BYO
 # relay. iroh already pulls iroh-relay's CLIENT; this adds the server. Redirected

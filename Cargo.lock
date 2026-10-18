@@ -2098,6 +2098,7 @@ dependencies = [
  "filetime",
  "futures-lite",
  "hex",
+ "hop-doc",
  "hop-invite",
  "hop-net",
  "hop-transfer",
@@ -2127,6 +2128,25 @@ dependencies = [
  "wirehop-vt",
  "xxhash-rust",
  "zstd",
+]
+
+[[package]]
+name = "hop-doc"
+version = "0.9.40"
+dependencies = [
+ "anyhow",
+ "futures-lite",
+ "hop-net",
+ "iroh",
+ "iroh-blobs",
+ "iroh-docs",
+ "iroh-gossip",
+ "rand 0.9.2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

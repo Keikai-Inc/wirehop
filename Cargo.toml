@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hop-cli", "crates/hop-core", "crates/hop-invite", "crates/hop-net", "crates/hop-transfer", "crates/hop-ext-echo", "crates/hop-mcp", "crates/hop-vt"]
+members = ["crates/hop-cli", "crates/hop-core", "crates/hop-invite", "crates/hop-net", "crates/hop-transfer", "crates/hop-doc", "crates/hop-ext-echo", "crates/hop-mcp", "crates/hop-vt"]
 resolver = "2"
 
 [workspace.package]
@@ -14,6 +14,7 @@ hop-core = { path = "crates/hop-core" }
 hop-invite = { path = "crates/hop-invite" }
 hop-net = { path = "crates/hop-net" }
 hop-transfer = { path = "crates/hop-transfer" }
+hop-doc = { path = "crates/hop-doc" }
 hop-mcp = { path = "crates/hop-mcp" }
 hop-vt = { path = "crates/hop-vt", package = "wirehop-vt" }
 
