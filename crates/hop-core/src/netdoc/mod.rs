@@ -1840,61 +1840,19 @@ impl NetDoc {
     /// once everything is present.
     #[cfg(unix)]
     pub async fn ensure_content_synced(&self) {
-        // Providers: the peers we're actively syncing the doc with — they hold the
-        // content and the endpoint already knows how to reach them. None → nothing
-        // to fetch from yet.
-        let providers: Vec<iroh::PublicKey> = match self.doc.get_sync_peers().await {
-            Ok(Some(peers)) => peers
-                .iter()
-                .filter_map(|b| iroh::PublicKey::from_bytes(b).ok())
-                .collect(),
-            _ => return,
-        };
-        if providers.is_empty() {
-            return;
+        // Roster entries only: those are what the VPN data plane reads.
+        let fetched = hop_doc::heal_missing_content(
+            &self.doc,
+            &self.fs_store,
+            &self.endpoint,
+            &[KEY_PEER_PREFIX, KEY_IP_PREFIX, KEY_VPN_PREFIX],
+            std::time::Duration::from_secs(20),
+        )
+        .await;
+        if fetched > 0 {
+            // Freshly-fetched content is now readable — nudge a refresh to pick it up.
+            self.vpn_refresh.notify_one();
         }
-
-        // Find roster entries whose content hasn't landed locally yet.
-        let mut missing: std::collections::HashSet<iroh_blobs::Hash> = std::collections::HashSet::new();
-        for prefix in [KEY_PEER_PREFIX, KEY_IP_PREFIX, KEY_VPN_PREFIX] {
-            let Ok(stream) = self.doc.get_many(Query::key_prefix(prefix.as_bytes()).build()).await
-            else {
-                continue;
-            };
-            let mut stream = std::pin::pin!(stream);
-            while let Some(Ok(entry)) = stream.next().await {
-                if entry.content_len() == 0 {
-                    continue; // tombstone — no content expected
-                }
-                let hash = entry.content_hash();
-                if self.fs_store.get_bytes(hash).await.is_err() {
-                    missing.insert(hash);
-                }
-            }
-        }
-        if missing.is_empty() {
-            return;
-        }
-
-        tracing::warn!(
-            "netdoc: {} roster blob(s) missing content locally — re-fetching from {} sync peer(s)",
-            missing.len(),
-            providers.len()
-        );
-        let downloader = iroh_blobs::api::downloader::Downloader::new(&self.fs_store, &self.endpoint);
-        for hash in missing {
-            let dl = downloader.download(
-                hash,
-                iroh_blobs::api::downloader::Shuffled::new(providers.clone()),
-            );
-            match tokio::time::timeout(std::time::Duration::from_secs(20), dl).await {
-                Ok(Ok(())) => tracing::debug!("netdoc: re-fetched missing content {hash}"),
-                Ok(Err(e)) => tracing::debug!("netdoc: content re-fetch for {hash} failed: {e:#}"),
-                Err(_) => tracing::debug!("netdoc: content re-fetch for {hash} timed out"),
-            }
-        }
-        // Freshly-fetched content is now readable — nudge a refresh to pick it up.
-        self.vpn_refresh.notify_one();
     }
 
     // ── Host tags + role-derived reach (Steps 3 & 5) ─────────────────────

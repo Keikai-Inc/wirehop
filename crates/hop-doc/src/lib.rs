@@ -235,6 +235,59 @@ pub async fn resume_sync(doc: &Doc, self_id: iroh::EndpointId, peers: Vec<Endpoi
     n
 }
 
+/// Re-fetch content for entries under any of `prefixes` whose blob is not in
+/// the local store, from the peers `doc` is currently syncing with. Returns
+/// how many blobs were fetched.
+///
+/// iroh-docs can deliver an entry (key, author, hash) without its content
+/// ever arriving, e.g. when a sync with a just-restarted peer is interrupted.
+/// Readers skip such entries, so without this heal the value stays invisible
+/// until some later write happens to bring it. Each fetch is bounded by
+/// `per_blob`.
+pub async fn heal_missing_content(
+    doc: &Doc,
+    blobs: &FsStore,
+    endpoint: &Endpoint,
+    prefixes: &[&str],
+    per_blob: Duration,
+) -> usize {
+    let providers: Vec<iroh::PublicKey> = match doc.get_sync_peers().await {
+        Ok(Some(peers)) => peers.iter().filter_map(|b| iroh::PublicKey::from_bytes(b).ok()).collect(),
+        _ => return 0,
+    };
+    if providers.is_empty() {
+        return 0;
+    }
+    let mut missing = std::collections::HashSet::new();
+    for prefix in prefixes {
+        let Ok(stream) = doc.get_many(Query::key_prefix(prefix.as_bytes()).build()).await else { continue };
+        let mut stream = std::pin::pin!(stream);
+        while let Some(Ok(entry)) = stream.next().await {
+            if entry.content_len() == 0 {
+                continue;
+            }
+            if blobs.get_bytes(entry.content_hash()).await.is_err() {
+                missing.insert(entry.content_hash());
+            }
+        }
+    }
+    if missing.is_empty() {
+        return 0;
+    }
+    tracing::warn!("hop-doc: {} entr(ies) missing content locally; re-fetching from {} sync peer(s)", missing.len(), providers.len());
+    let downloader = iroh_blobs::api::downloader::Downloader::new(blobs, endpoint);
+    let mut fetched = 0;
+    for hash in missing {
+        let dl = downloader.download(hash, iroh_blobs::api::downloader::Shuffled::new(providers.clone()));
+        match tokio::time::timeout(per_blob, dl).await {
+            Ok(Ok(())) => fetched += 1,
+            Ok(Err(e)) => tracing::debug!("hop-doc: re-fetch of {hash} failed: {e:#}"),
+            Err(_) => tracing::debug!("hop-doc: re-fetch of {hash} timed out"),
+        }
+    }
+    fetched
+}
+
 /// Run `tick` every `interval` on a background task, forever.
 pub fn spawn_periodic<F, Fut>(interval: Duration, mut tick: F) -> tokio::task::JoinHandle<()>
 where
