@@ -1,0 +1,18 @@
+[package]
+name = "hop-net"
+description = "iroh endpoint binding and dialing tuned for flaky networks: QUIC transport, overlay address filter, mDNS discovery, last-direct-path cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+iroh.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
