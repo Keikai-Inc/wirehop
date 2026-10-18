@@ -49,7 +49,7 @@ fn hop_relays() -> hop_net::Relays {
 }
 
 fn hop_options(alpns: Vec<Vec<u8>>, online_timeout: Duration) -> hop_net::EndpointOptions {
-    hop_net::EndpointOptions { relays: hop_relays(), alpns, online_timeout, local_discovery: true }
+    hop_net::EndpointOptions { relays: hop_relays(), alpns, online_timeout, local_discovery: true, port: None }
 }
 
 /// Create an iroh endpoint configured for hosting (accepting connections).

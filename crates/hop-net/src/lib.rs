@@ -102,6 +102,10 @@ pub struct EndpointOptions {
     pub online_timeout: Duration,
     /// Add mDNS local discovery (best-effort).
     pub local_discovery: bool,
+    /// Bind this UDP port on all interfaces (IPv4 required, IPv6 best-effort)
+    /// instead of a random one, so addresses peers remember stay valid across
+    /// restarts. `None` keeps iroh's default (random) binding.
+    pub port: Option<u16>,
 }
 
 impl Default for EndpointOptions {
@@ -111,6 +115,7 @@ impl Default for EndpointOptions {
             alpns: Vec::new(),
             online_timeout: Duration::from_secs(10),
             local_discovery: true,
+            port: None,
         }
     }
 }
@@ -118,15 +123,25 @@ impl Default for EndpointOptions {
 /// Bind an endpoint with n0 DNS/pkarr address lookup, hop's transport tuning
 /// and the overlay filter, then wait up to `online_timeout` for the relay.
 pub async fn bind(secret_key: SecretKey, opts: &EndpointOptions) -> Result<Endpoint> {
-    let endpoint = Endpoint::builder(presets::N0)
+    let mut builder = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
         .relay_mode(opts.relays.mode())
         .transport_config(transport_config())
         .addr_filter(overlay_addr_filter())
-        .alpns(opts.alpns.clone())
-        .bind()
-        .await
-        .context("Failed to bind iroh endpoint")?;
+        .alpns(opts.alpns.clone());
+    if let Some(port) = opts.port {
+        use iroh::endpoint::BindOpts;
+        builder = builder
+            .clear_ip_transports()
+            .bind_addr_with_opts(SocketAddr::from(([0, 0, 0, 0], port)), BindOpts::default().set_is_default_route(true))
+            .context("IPv4 bind address")?
+            .bind_addr_with_opts(
+                SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+                BindOpts::default().set_is_required(false).set_is_default_route(true),
+            )
+            .context("IPv6 bind address")?;
+    }
+    let endpoint = builder.bind().await.context("Failed to bind iroh endpoint")?;
     if opts.local_discovery {
         enable_local_discovery(&endpoint);
     }
@@ -293,6 +308,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fixed_port_is_bound_and_reusable_after_close() {
+        let port = {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let opts = EndpointOptions { relays: Relays::Disabled, local_discovery: false, port: Some(port), ..Default::default() };
+        for _ in 0..2 {
+            let ep = bind(SecretKey::generate(&mut rand::rng()), &opts).await.unwrap();
+            assert!(ep.bound_sockets().iter().any(|a| a.port() == port), "{:?}", ep.bound_sockets());
+            ep.close().await;
+        }
+    }
+
+    #[tokio::test]
     async fn two_local_endpoints_connect_without_a_relay() {
         const ALPN: &[u8] = b"hop-net-test/1";
         let opts = EndpointOptions {
@@ -300,6 +329,7 @@ mod tests {
             alpns: vec![ALPN.to_vec()],
             online_timeout: Duration::from_secs(1),
             local_discovery: false,
+            port: None,
         };
         let server = bind(SecretKey::generate(&mut rand::rng()), &opts).await.unwrap();
         let client = bind(SecretKey::generate(&mut rand::rng()), &EndpointOptions { alpns: vec![], ..opts })
