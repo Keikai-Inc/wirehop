@@ -26,6 +26,10 @@ sessions, PTYs, exec, transfer, tunnels, warren documents, invites or roles.
 | `members`: address → member id | egress reach check | the ids handed to `VpnHooks::reach_allowed` |
 | `local` | ingress | this node's address, the only accepted destination (plus gateway routes) |
 
+- Subnet routes: `VpnHooks::accepted_routes` is re-read every 15 s and at
+  once on `DataPlane::refresh_routes()`; the gateway side is
+  `DataPlane::gateway_routes()` (ingress delivers a datagram for a LAN address
+  only when an entry covers it and admits the sender's address).
 - Setters replace a table atomically. **Last-known-good:** an empty table
   never replaces a non-empty one (returns `false`); an empty rebuild is almost
   always a sync gap (552d110, 94abcb6). Shrinking to zero is explicit:
@@ -81,11 +85,25 @@ A root process that does three things for one uid, over a unix socket:
 |---|---|---|
 | `CreateTun { addr, prefix }` | `addr` and the whole block `addr/prefix` inside the allowed range (default `100.64.0.0/10`); at most 16 per client | TUN fd; the block is routed to it (macOS `route add`, Linux from the netmask) |
 | `BindDns { addr }` | port 53, `addr` is one of this client's TUN addresses or loopback | UDP socket fd |
+| `AddRoute { tun, net, prefix }` / `DelRoute` | `tun` is this client's TUN; the range is RFC 1918 (10/8, 172.16/12, 192.168/16) with host bits clear and covers none of this host's own addresses; at most 64 per client | `Ok`; `ip route replace <range> dev <tun>` (macOS `route add -interface`) |
+| `Forward { tun, routes }` | `tun` is this client's TUN; RFC 1918 ranges only, at most 64; Linux | `Ok`; replaces this TUN's forwarding (empty stops it) |
 
 - The binary: `hop-privhelper --socket <path> --uid <uid> [--range <cidr>]`.
   The socket is chowned to the uid, mode 0600; the peer uid is checked on
   every connection (`SO_PEERCRED` / `getpeereid`).
-- Devices live as long as the client's connection.
+- Devices live as long as the client's connection; routes and forwarding set
+  for them are undone when it closes.
+- **Forwarding** (a gateway for a LAN, `routes.rs`): IPv4 forwarding is turned
+  on (and back off when the last forwarding TUN goes, if the helper turned it
+  on; a read-only `/proc/sys` with forwarding already on is fine), then an
+  nftables table pair `hop_ph_<tun>`: `inet` forward accepts only packets from
+  the TUN's block to the named ranges and the established/related replies,
+  drops every other packet in or out of that TUN (a LAN host cannot open a
+  connection to a member), clamps TCP MSS to the route MTU, and an `ip`
+  postrouting chain masquerades the TUN block's sources to those ranges (NAT
+  in an `inet` table silently does nothing on older kernels, as hop's gateway
+  learned). Needs `nft` (nftables). Tools are run from `/usr/sbin`, `/sbin`,
+  `/usr/bin`, `/bin` only, never from `PATH`.
 - Client: `hop_privhelper::Client::connect(path)?.create_tun(addr, 16)?`, then
   `hop_vpn::device::tun_from_fd(fd)`.
 - hop's privsep monitor uses the same validation, device creation, DNS bind

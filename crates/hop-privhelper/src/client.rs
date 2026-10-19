@@ -20,7 +20,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::wire::{recv_fd, recv_msg, send_msg};
-use crate::{Reply, Request};
+use crate::{Range, Reply, Request};
 
 /// A connection to the helper. Calls block briefly (a local round trip).
 pub struct Client {
@@ -57,11 +57,54 @@ impl Client {
         })
     }
 
+    /// Route the LAN range `range` into this client's TUN at `tun` (a member
+    /// using a gateway). Only RFC 1918 ranges that do not cover this host's own
+    /// addresses are accepted.
+    pub fn add_route(&mut self, tun: Ipv4Addr, range: Range) -> Result<()> {
+        self.call_ok(&Request::AddRoute {
+            tun: tun.octets(),
+            net: range.net.octets(),
+            prefix: range.prefix,
+        })
+    }
+
+    /// Withdraw a route added with [`Client::add_route`].
+    pub fn del_route(&mut self, tun: Ipv4Addr, range: Range) -> Result<()> {
+        self.call_ok(&Request::DelRoute {
+            tun: tun.octets(),
+            net: range.net.octets(),
+            prefix: range.prefix,
+        })
+    }
+
+    /// Forward, with NAT, from this client's TUN at `tun` to exactly `routes`
+    /// (a gateway); an empty list stops forwarding. Linux only.
+    pub fn forward(&mut self, tun: Ipv4Addr, routes: &[Range]) -> Result<()> {
+        self.call_ok(&Request::Forward {
+            tun: tun.octets(),
+            routes: routes.iter().map(|r| (r.net.octets(), r.prefix)).collect(),
+        })
+    }
+
     fn call(&mut self, req: &Request) -> Result<OwnedFd> {
         let fd = self.sock.as_raw_fd();
         send_msg(fd, req).context("sending to the privileged helper")?;
         match recv_msg::<Reply>(fd).context("reading the privileged helper's reply")? {
             Reply::OkFd => recv_fd(fd),
+            Reply::Ok => anyhow::bail!("the privileged helper sent no fd"),
+            Reply::Error { message } => anyhow::bail!("the privileged helper refused: {message}"),
+        }
+    }
+
+    fn call_ok(&mut self, req: &Request) -> Result<()> {
+        let fd = self.sock.as_raw_fd();
+        send_msg(fd, req).context("sending to the privileged helper")?;
+        match recv_msg::<Reply>(fd).context("reading the privileged helper's reply")? {
+            Reply::Ok => Ok(()),
+            Reply::OkFd => {
+                drop(recv_fd(fd));
+                anyhow::bail!("the privileged helper sent an unexpected fd")
+            }
             Reply::Error { message } => anyhow::bail!("the privileged helper refused: {message}"),
         }
     }

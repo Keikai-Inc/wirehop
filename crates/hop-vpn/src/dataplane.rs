@@ -50,7 +50,8 @@ pub trait VpnHooks: Send + Sync + 'static {
     }
 
     /// Subnet/exit routes this node accepted: `(cidr, gateway)`. Re-read every
-    /// 15 s; each one is installed on the TUN. Default: none.
+    /// 15 s and on [`DataPlane::refresh_routes`]; each one is installed on the
+    /// TUN. Default: none.
     fn accepted_routes(&self) -> BoxFuture<'_, Vec<(String, Route)>> {
         Box::pin(async { Vec::new() })
     }
@@ -180,6 +181,8 @@ struct Inner {
     last_datagram: RwLock<HashMap<EndpointId, Instant>>,
     gateway: GatewayCidrs,
     siit: SiitSlot,
+    /// Re-read [`VpnHooks::accepted_routes`] now (the caller's routes changed).
+    routes_changed: tokio::sync::Notify,
     /// Test-only fault: when it returns true the data plane is dead.
     wedged: OnceLock<fn() -> bool>,
 }
@@ -269,6 +272,7 @@ impl DataPlane {
                 last_datagram: RwLock::new(HashMap::new()),
                 gateway: Arc::new(RwLock::new(Vec::new())),
                 siit: Arc::new(RwLock::new(SiitState::default())),
+                routes_changed: tokio::sync::Notify::new(),
                 wedged: OnceLock::new(),
             }),
         }
@@ -299,6 +303,12 @@ impl DataPlane {
 
     pub fn siit(&self) -> &SiitSlot {
         &self.inner.siit
+    }
+
+    /// The caller's accepted routes changed: the egress loop re-reads
+    /// [`VpnHooks::accepted_routes`] now instead of at the next 15 s tick.
+    pub fn refresh_routes(&self) {
+        self.inner.routes_changed.notify_one();
     }
 
     /// Install a fault check (tests): while it returns true, nothing is sent,
@@ -618,7 +628,12 @@ impl DataPlane {
                     });
                     continue;
                 }
-                _ = route_refresh.tick() => {
+                _ = async {
+                    tokio::select! {
+                        _ = route_refresh.tick() => {}
+                        _ = self.inner.routes_changed.notified() => {}
+                    }
+                } => {
                     let fresh = hooks.accepted_routes().await;
                     for (cidr, _) in &fresh {
                         if !accepted_routes.iter().any(|(c, _)| c == cidr) {

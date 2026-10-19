@@ -510,3 +510,72 @@ async fn a_pair_converges_on_one_connection() {
     assert!(delivered_within(low, high, ipv4(lo_addr, hi_addr, 4), Duration::from_secs(5)).await);
     assert!(delivered_within(high, low, ipv4(hi_addr, lo_addr, 5), Duration::from_secs(5)).await);
 }
+
+/// `refresh_routes` makes the egress loop re-read the accepted routes at once
+/// (not at the next 15 s tick): new ones are installed, withdrawn ones removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_routes_applies_accepted_routes_at_once() {
+    #[derive(Default)]
+    struct Routes {
+        accepted: std::sync::Mutex<Vec<(String, Route)>>,
+        log: std::sync::Mutex<Vec<String>>,
+    }
+    struct Hooks(Arc<Routes>);
+    impl VpnHooks for Hooks {
+        fn accepted_routes(&self) -> BoxFuture<'_, Vec<(String, Route)>> {
+            let v = self.0.accepted.lock().unwrap().clone();
+            Box::pin(async move { v })
+        }
+        fn install_route(&self, cidr: &str, _dev: &str) {
+            self.0.log.lock().unwrap().push(format!("+{cidr}"));
+        }
+        fn uninstall_route(&self, cidr: &str, _dev: &str) {
+            self.0.log.lock().unwrap().push(format!("-{cidr}"));
+        }
+    }
+    let routes = Arc::new(Routes::default());
+    let dp = DataPlane::new(endpoint(None).await);
+    dp.roster().set_local(Some(A));
+    let (_inject, from_kernel) = mpsc::channel(16);
+    let (to_kernel, _delivered) = mpsc::channel(16);
+    dp.start(
+        Arc::new(ChanDev {
+            from_kernel: Mutex::new(from_kernel),
+            to_kernel,
+        }),
+        Arc::new(Hooks(routes.clone())),
+    );
+    // The first tick of the 15 s interval fires at once; let it pass.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let gw = Route {
+        endpoint: key(2),
+        relay: None,
+    };
+    *routes.accepted.lock().unwrap() = vec![("192.168.77.0/24".into(), gw)];
+    dp.refresh_routes();
+    let log = |want: &[&str]| {
+        let routes = routes.clone();
+        let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+        async move {
+            for _ in 0..20 {
+                if *routes.log.lock().unwrap() == want {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        }
+    };
+    assert!(
+        log(&["+192.168.77.0/24"]).await,
+        "{:?}",
+        routes.log.lock().unwrap()
+    );
+    routes.accepted.lock().unwrap().clear();
+    dp.refresh_routes();
+    assert!(
+        log(&["+192.168.77.0/24", "-192.168.77.0/24"]).await,
+        "{:?}",
+        routes.log.lock().unwrap()
+    );
+}

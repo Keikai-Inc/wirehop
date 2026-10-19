@@ -13,10 +13,13 @@
 //! |---|---|
 //! | create a TUN for `addr/prefix` | `addr` is inside the allowed range and the block `addr/prefix` does not reach outside it |
 //! | bind DNS on `addr` | port 53, and `addr` is the address of a TUN created for this client, or loopback |
+//! | route a LAN range into a TUN | the TUN is this client's; the range is RFC 1918 and covers none of this host's addresses ([`routes`]) |
+//! | forward from a TUN to LAN ranges (gateway) | the TUN is this client's; RFC 1918 ranges only; Linux (nftables) ([`routes`]) |
 //!
 //! The pieces:
 //! - [`wire`]: length-prefixed bincode messages and fd passing on a unix socket;
 //! - [`create_tun`], [`ensure_route`], [`bind_dns`]: the privileged acts;
+//! - [`routes`]: subnet routes (members) and LAN forwarding with NAT (gateways);
 //! - [`Client`]: the unprivileged side (`Client::connect(path)?.create_tun(..)`);
 //! - [`server::serve`]: the helper side, run by the `hop-privhelper` binary.
 #![cfg(unix)]
@@ -28,6 +31,7 @@ use std::os::fd::OwnedFd;
 use anyhow::{Context, Result};
 
 pub mod client;
+pub mod routes;
 pub mod server;
 pub mod wire;
 
@@ -215,13 +219,35 @@ pub enum Request {
     CreateTun { addr: [u8; 4], prefix: u8 },
     /// Bind UDP `addr:53` and return the socket's fd.
     BindDns { addr: [u8; 4] },
+    /// Route the LAN range `net/prefix` into this client's TUN at `tun`.
+    AddRoute {
+        tun: [u8; 4],
+        net: [u8; 4],
+        prefix: u8,
+    },
+    /// Withdraw a route added with `AddRoute`.
+    DelRoute {
+        tun: [u8; 4],
+        net: [u8; 4],
+        prefix: u8,
+    },
+    /// Forward (with NAT) from this client's TUN at `tun` to exactly these LAN
+    /// ranges, replacing the previous set; empty stops forwarding.
+    Forward {
+        tun: [u8; 4],
+        routes: Vec<([u8; 4], u8)>,
+    },
 }
 
 /// The helper's answer. `OkFd` is followed by one fd on the socket.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Reply {
     OkFd,
-    Error { message: String },
+    Error {
+        message: String,
+    },
+    /// Done; no fd follows.
+    Ok,
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! `hop-privhelper --socket <path> --uid <uid> [--range <cidr>]`
 //!
-//! Runs as root and serves TUN creation, route setup and the DNS bind to the
+//! Runs as root and serves TUN creation, route setup, the DNS bind, LAN routes
+//! into its TUNs and LAN forwarding (gateways, Linux, nftables) to the
 //! one user `--uid`, over the unix socket at `--socket` (created owned by that
 //! user, mode 0600). Every address must be inside `--range` (default
 //! `100.64.0.0/10`). See the library docs for exactly what it will do.
