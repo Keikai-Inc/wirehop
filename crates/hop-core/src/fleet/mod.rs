@@ -572,6 +572,7 @@ pub fn handle_create_fleet_invite(
     max_uses: u32,
     expiry_secs: u64,
     tier: Option<String>,
+    role: Option<String>,
 ) -> AdminResponse {
     use crate::invite::InviteTier;
     // Parse the tier; default (None) preserves the legacy admin/Creator behaviour.
@@ -603,6 +604,21 @@ pub fn handle_create_fleet_invite(
         None | Some(InviteTier::Admin) => (PeerRole::Creator, None),
         Some(InviteTier::WarrenOnly) => (PeerRole::Peer, Some("warren-only".to_string())),
         Some(InviteTier::Client) | Some(InviteTier::Node) => (PeerRole::Peer, None),
+    };
+    // An explicit role (non-admin tiers): e.g. a network-only role so fleet
+    // members reach services but never open sessions.
+    let role_name = match (&role, &peer_role) {
+        (Some(r), PeerRole::Peer) => {
+            let known = RolesStore::load(config_dir).map(|s| s.roles.iter().any(|d| &d.name == r)).unwrap_or(false);
+            if !known {
+                return AdminResponse::Error { message: format!("no role named {r:?} on this host") };
+            }
+            Some(r.clone())
+        }
+        (Some(_), _) => {
+            return AdminResponse::Error { message: "--role applies to client, warren-only and node tiers".to_string() };
+        }
+        (None, _) => role_name,
     };
     // A fleet invite is the reusable, warren-scoped path: one token N hosts
     // redeem. max_uses > 1 makes the underlying pending invite reusable.
@@ -1401,12 +1417,34 @@ mod tests {
     }
 
     #[test]
+    fn fleet_invite_takes_an_existing_role() {
+        use crate::invite::PendingInvitesStore;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("netdoc.ticket"), "dummy-ticket").unwrap();
+        let pk = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+        let make = |tier: &str, role: &str| {
+            handle_create_fleet_invite(dir.path(), None, &pk, vec!["db".into()], 3, 3600, Some(tier.into()), Some(role.into()))
+        };
+        assert!(matches!(make("node", "reach"), AdminResponse::Error { .. }), "unknown role");
+        let def: RoleDefinition = serde_json::from_value(serde_json::json!({
+            "name": "reach", "host_tags": ["*"], "user_mode": "individual", "sudo": false,
+            "admin": false, "groups": [], "shell": null, "network_only": true,
+        }))
+        .unwrap();
+        RolesStore { roles: vec![def] }.save(dir.path()).unwrap();
+        assert!(matches!(make("node", "reach"), AdminResponse::FleetInviteCreated { .. }));
+        let store = PendingInvitesStore::load(dir.path()).unwrap();
+        assert_eq!(store.invites.last().unwrap().role_name.as_deref(), Some("reach"));
+        assert!(matches!(make("admin", "reach"), AdminResponse::Error { .. }), "admin tier keeps its role");
+    }
+
+    #[test]
     fn fleet_invite_tier_recorded_on_host_not_in_token() {
         use crate::invite::{decode_invite, InviteTier, PendingInvitesStore};
         let dir = tempfile::tempdir().unwrap();
         let pk = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
         let make = |tier: Option<&str>| {
-            handle_create_fleet_invite(dir.path(), None, &pk, vec![], 0, 3600, tier.map(String::from))
+            handle_create_fleet_invite(dir.path(), None, &pk, vec![], 0, 3600, tier.map(String::from), None)
         };
         let tok_of = |resp: AdminResponse| match resp {
             AdminResponse::FleetInviteCreated { token } => decode_invite(&token).unwrap(),

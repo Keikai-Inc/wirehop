@@ -231,6 +231,10 @@ pub enum AdminRequest {
         /// behaviour. A warren tier needs a warren on the orchestrating host.
         #[serde(default)]
         tier: Option<String>,
+        /// Role for redeemers of a non-admin tier (must exist). `None` keeps
+        /// the tier's default role.
+        #[serde(default)]
+        role: Option<String>,
     },
     /// List fleet members.
     ListFleet { tag_filter: Option<String> },

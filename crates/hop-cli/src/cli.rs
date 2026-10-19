@@ -814,6 +814,9 @@ pub enum AdminAction {
         /// Default: admin (legacy behaviour). Warren tiers need a warren.
         #[arg(long, value_name = "TIER")]
         tier: Option<String>,
+        /// Role for redeemers (non-admin tiers; must exist on this host)
+        #[arg(long)]
+        role: Option<String>,
     },
     /// List fleet members (orchestrator)
     FleetList {

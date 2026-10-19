@@ -4432,11 +4432,12 @@ fn build_admin_request(action: &AdminAction) -> AdminRequest {
             invite: *invite,
         },
         AdminAction::Status => AdminRequest::Status,
-        AdminAction::FleetInvite { tags, max_uses, expiry, tier } => AdminRequest::CreateFleetInvite {
+        AdminAction::FleetInvite { tags, max_uses, expiry, tier, role } => AdminRequest::CreateFleetInvite {
             tags: tags.clone(),
             max_uses: *max_uses,
             expiry_secs: *expiry,
             tier: tier.clone(),
+            role: role.clone(),
         },
         AdminAction::FleetList { tag } => AdminRequest::ListFleet {
             tag_filter: tag.clone(),
