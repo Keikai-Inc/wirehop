@@ -405,11 +405,19 @@ pub fn build_invite_token(
     // verifies, and hands it over in `AuthResultV2`. Nothing about the warren
     // rides in the token.
     let tier = params.tier.unwrap_or_else(|| default_tier(config_dir));
+    // A peer that can never open a session (warren-only tier, or a
+    // network-only role) never logs in, so it is bound to no unix account:
+    // the operator's default (often root) would only make the invite fail.
+    let username = if never_opens_sessions(config_dir, tier, resolved_role_name.as_deref()) {
+        None
+    } else {
+        params.username.clone()
+    };
     generate_invite_with_tier(
         host_public_key,
         config_dir,
         relay_url,
-        params.username.as_deref(),
+        username.as_deref(),
         params.host_name.as_deref(),
         peer_role,
         resolved_role_name,
@@ -418,6 +426,17 @@ pub fn build_invite_token(
         params.max_uses,
         tier,
     )
+}
+
+/// Whether a peer admitted under `tier` and `role` is network-only.
+fn never_opens_sessions(config_dir: &Path, tier: InviteTier, role: Option<&str>) -> bool {
+    if tier == InviteTier::WarrenOnly {
+        return true;
+    }
+    let Some(role) = role else { return false };
+    crate::fleet::RolesStore::load(config_dir)
+        .map(|r| r.roles.iter().any(|d| d.name == role && d.network_only))
+        .unwrap_or(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -853,6 +872,39 @@ mod tests {
         assert_eq!(inv.role_name.as_deref(), Some("developer"));
         assert!(inv.secret_hash.starts_with("sha256:"));
         assert_eq!(inv.id.len(), 8);
+    }
+
+    #[test]
+    fn network_only_invites_bind_no_account() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("netdoc.ticket"), "WRITE-TICKET").unwrap();
+        let role = |name: &str, network_only: bool| {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "host_tags": ["*"], "user_mode": "individual", "sudo": false,
+                "admin": false, "groups": [], "shell": null, "network_only": network_only,
+            }))
+            .unwrap()
+        };
+        crate::fleet::RolesStore { roles: vec![role("member", false), role("reach", true)] }.save(dir.path()).unwrap();
+        let secret = iroh::SecretKey::from_bytes(&[7u8; 32]);
+        let mint = |tier, role: &str| {
+            let params = InviteParams {
+                // `root` would be refused if it were bound.
+                username: Some("root".into()),
+                role_name: Some(role.into()),
+                tier: Some(tier),
+                host_name: None,
+                max_uses: None,
+                expiry: None,
+                sandbox: SandboxPolicy::default(),
+            };
+            build_invite_token(&secret.public(), dir.path(), None, &params)
+        };
+        mint(InviteTier::WarrenOnly, "member").unwrap();
+        mint(InviteTier::Node, "reach").unwrap();
+        assert!(mint(InviteTier::Node, "member").is_err(), "a session role still binds the account");
+        let store = PendingInvitesStore::load(dir.path()).unwrap();
+        assert!(store.invites.iter().all(|i| i.username.is_none()));
     }
 
     #[test]

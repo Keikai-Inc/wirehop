@@ -4461,6 +4461,7 @@ fn build_admin_request(action: &AdminAction) -> AdminRequest {
                 shell,
                 exec_tags,
                 search_tags,
+                network_only,
             } => AdminRequest::CreateRole {
                 definition: RoleDefinition {
                     name: name.clone(),
@@ -4468,7 +4469,7 @@ fn build_admin_request(action: &AdminAction) -> AdminRequest {
                     user_mode: if *shared { UserMode::Shared } else { UserMode::Individual },
                     sudo: *sudo,
                     admin: *admin,
-                    network_only: false,
+                    network_only: *network_only,
                     groups: groups.clone(),
                     shell: shell.clone(),
                     sandbox: hop_core::sandbox::SandboxPolicy::default(),
@@ -4486,6 +4487,7 @@ fn build_admin_request(action: &AdminAction) -> AdminRequest {
                 admin,
                 exec_tags,
                 search_tags,
+                network_only,
             } => AdminRequest::UpdateRole {
                 name: name.clone(),
                 updates: RoleUpdates {
@@ -4495,6 +4497,7 @@ fn build_admin_request(action: &AdminAction) -> AdminRequest {
                     admin: *admin,
                     exec_tags: exec_tags.clone(),
                     search_tags: search_tags.clone(),
+                    network_only: *network_only,
                     ..Default::default()
                 },
             },

@@ -874,6 +874,10 @@ pub enum RoleAction {
         /// middle tier between `network-only` (none) and full exec.
         #[arg(long, value_delimiter = ',')]
         search_tags: Vec<String>,
+        /// Network reach only: members with this role reach hosts over the
+        /// warren but never open shell/exec/transfer sessions.
+        #[arg(long)]
+        network_only: bool,
     },
     /// List all roles
     List,
@@ -899,6 +903,9 @@ pub enum RoleAction {
         /// Replace the read-only search tag scope (comma-separated; `*` = all)
         #[arg(long, value_delimiter = ',')]
         search_tags: Option<Vec<String>>,
+        /// Set network-reach-only (no host sessions)
+        #[arg(long)]
+        network_only: Option<bool>,
     },
     /// Delete a role
     Delete {

@@ -34,7 +34,11 @@ pub enum DsRequest {
     /// owns the identity/netdoc, so the local operator CLI asks it to mint
     /// invites / report identity instead of reading `_hop`-owned config + needing
     /// root. The socket is group-restricted to the operator group.
-    Admin(Box<crate::proto::AdminRequest>),
+    ///
+    /// Carried as JSON inside the frame: admin types use `skip_serializing_if`
+    /// and `serde_json::Value`, which bincode cannot round-trip (a role
+    /// definition failed to decode, so `hop admin self role ...` broke).
+    Admin(#[serde(with = "as_json")] Box<crate::proto::AdminRequest>),
     /// Read the data-plane (VPN forwarding) counters. Non-mutating; lets
     /// `hop debug net-stats` poll drop/queue/latency metrics from the worker.
     /// Appended last to keep existing variant discriminants stable.
@@ -73,7 +77,7 @@ pub enum DsResponse {
     SecretValue(Option<Vec<u8>>),
     SecretNames(Vec<String>),
     StringList(Vec<String>),
-    Admin(Box<crate::proto::AdminResponse>),
+    Admin(#[serde(with = "as_json")] Box<crate::proto::AdminResponse>),
     NetStats(Box<crate::netstats::NetStatsSnapshot>),
     AuditEvents(Vec<crate::audit::AuditEvent>),
     CronRuns(Vec<CronRun>),
@@ -81,4 +85,50 @@ pub enum DsResponse {
     /// fields without breaking a CLI that is newer or older than the daemon.
     /// Appended last.
     Health(String),
+}
+
+/// Serde adapter: a value as a JSON string (for the non-self-describing
+/// bincode frame).
+mod as_json {
+    use serde::de::{DeserializeOwned, Error as _};
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        serde_json::to_string(v).map_err(S::Error::custom)?.serialize(s)
+    }
+
+    pub fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+        let s = String::deserialize(d)?;
+        serde_json::from_str(&s).map_err(D::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{AdminRequest, AdminResponse, RoleDefinition};
+
+    #[test]
+    fn admin_role_definitions_cross_the_socket() {
+        let def: RoleDefinition = serde_json::from_value(serde_json::json!({
+            "name": "reach", "host_tags": ["*"], "user_mode": "individual", "sudo": false,
+            "admin": false, "groups": [], "shell": null, "network_only": true,
+        }))
+        .unwrap();
+        let req = DsRequest::Admin(Box::new(AdminRequest::CreateRole { definition: def }));
+        let b = bincode::serde::encode_to_vec(&req, bincode::config::standard()).unwrap();
+        let (back, _): (DsRequest, _) = bincode::serde::decode_from_slice(&b, bincode::config::standard()).unwrap();
+        match back {
+            DsRequest::Admin(a) => match *a {
+                AdminRequest::CreateRole { definition } => assert!(definition.network_only),
+                _ => panic!("wrong request"),
+            },
+            _ => panic!("wrong variant"),
+        }
+        let resp = DsResponse::Admin(Box::new(AdminResponse::Error { message: "x".into() }));
+        let b = bincode::serde::encode_to_vec(&resp, bincode::config::standard()).unwrap();
+        let (back, _): (DsResponse, _) = bincode::serde::decode_from_slice(&b, bincode::config::standard()).unwrap();
+        assert!(matches!(back, DsResponse::Admin(_)));
+    }
 }
