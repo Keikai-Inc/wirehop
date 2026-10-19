@@ -564,6 +564,7 @@ impl AggregateInvitesStore {
 
 // --- Fleet admin handlers ---
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle_create_fleet_invite(
     config_dir: &Path,
     relay_url: Option<&str>,
