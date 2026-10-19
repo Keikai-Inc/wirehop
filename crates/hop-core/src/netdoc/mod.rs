@@ -1669,6 +1669,17 @@ impl NetDoc {
             }
         }
 
+        // A removed member's `ip/`/`vpn/` claims outlive it in the doc; only the
+        // (admin-validated, replicated) revocation says it is gone. Drop every
+        // address a revoked node owns so its traffic stops within a refresh.
+        // (Filtering by roster instead would strand leaf members, which don't
+        // replicate the full roster.)
+        let revoked = self.revoked_nodes().await;
+        let revoked_addrs: std::collections::HashSet<std::net::Ipv4Addr> =
+            ip_owner.iter().filter(|(_, n)| revoked.contains(*n)).map(|(a, _)| *a).collect();
+        ip_owner.retain(|_, n| !revoked.contains(n));
+        roster_endpoints.retain(|(_, a)| !revoked_addrs.contains(a));
+
         // vpn/ table → endpoint-id → vIP, each validated against the owner's
         // vouched author. Seed the map with the roster endpoints first (the base
         // the shared `vpn/` scan and self-doc override may refine).
@@ -1683,7 +1694,9 @@ impl NetDoc {
             let key = String::from_utf8_lossy(entry.key());
             let Some(addr_str) = key.strip_prefix(KEY_VPN_PREFIX) else { continue };
             let Ok(addr) = addr_str.parse::<std::net::Ipv4Addr>() else { continue };
-            let owner = ip_owner.get(&addr).map(|s| s.as_str());
+            // An endpoint for an address nobody (unrevoked) owns authorizes nothing.
+            let Some(owner) = ip_owner.get(&addr).map(|s| s.as_str()) else { continue };
+            let owner = Some(owner);
             if !self_entry_author_ok(owner, &entry.author(), &bindings, mode) {
                 tracing::warn!("netdoc C1: vpn/{addr} author ≠ owner binding — REJECTED (forged endpoint/interception attempt)");
                 continue;
@@ -1753,6 +1766,8 @@ impl NetDoc {
         // drops to zero peers keeps a few stale endpoint→vIP entries, which is
         // harmless: a departed endpoint-id can no longer connect.)
         if map.is_empty() {
+            // Revoked peers never survive as "last-known-good".
+            self.vpn_peer_ips.write().await.retain(|_, a| !revoked_addrs.contains(a));
             let prev_len = self.vpn_peer_ips.read().await.len();
             if prev_len > 0 {
                 tracing::warn!(
@@ -3412,6 +3427,25 @@ impl NetDoc {
         Ok(())
     }
 
+    /// Every node with a valid (non-cleared, author-validated) revocation.
+    async fn revoked_nodes(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let Ok(s) = self.doc.get_many(Query::single_latest_per_key().key_prefix(KEY_REVOCATION_PREFIX.as_bytes()).build()).await
+        else {
+            return out;
+        };
+        let mut s = std::pin::pin!(s);
+        while let Some(Ok(entry)) = s.next().await {
+            if entry.content_len() == 0 || !self.validate_entry(entry.key(), entry.author()) {
+                continue;
+            }
+            if let Some(id) = String::from_utf8_lossy(entry.key()).strip_prefix(KEY_REVOCATION_PREFIX) {
+                out.insert(id.to_string());
+            }
+        }
+        out
+    }
+
     /// Whether a peer has been revoked.
     pub async fn is_revoked(&self, node_id: &str) -> Result<bool> {
         let key = format!("{KEY_REVOCATION_PREFIX}{node_id}");
@@ -5009,6 +5043,39 @@ mod tests {
     /// Layer 1: a refresh that computes an empty roster (a transient sync gap — e.g.
     /// blob content not yet re-fetched) must NOT wipe the working ingress map. The
     /// VPN keeps routing on last-known-good rather than black-holing until restart.
+    /// A removed (revoked) member's vIP and endpoint stop authorizing traffic,
+    /// even though its old `ip/`/`vpn/` claims are still in the doc, and even
+    /// when it was the only other member (no stale "last-known-good").
+    #[tokio::test]
+    async fn revoked_member_loses_vpn_ingress_and_egress() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = NetDoc::spawn(test_endpoint().await, dir.path(), Bootstrap::Create).await.expect("spawn");
+        net.record_founder_anchor(None);
+        let mk = |id: &str, vip: std::net::Ipv4Addr, ep: &str| {
+            let mut p = sample_peer(id, id);
+            p.vip = Some(vip.to_string());
+            p.vpn_endpoint = Some(ep.to_string());
+            p
+        };
+        let gone_ip = net.claim_virtual_ip("gone").await.unwrap();
+        net.put_peer(&mk("gone", gone_ip, "endpoint-gone")).await.unwrap();
+        net.refresh_vpn_peer_ips().await;
+        assert_eq!(net.vpn_peer_ips.read().await.get("endpoint-gone"), Some(&gone_ip));
+
+        // The only other member is removed: nothing may keep it routable.
+        net.revoke("gone", "admin removal", "2026-01-02T00:00:00Z").await.unwrap();
+        net.refresh_vpn_peer_ips().await;
+        assert_eq!(net.vpn_peer_ips.read().await.get("endpoint-gone"), None);
+
+        // With another member present, the survivor keeps its route.
+        let stay_ip = net.claim_virtual_ip("stay").await.unwrap();
+        net.put_peer(&mk("stay", stay_ip, "endpoint-stay")).await.unwrap();
+        net.refresh_vpn_peer_ips().await;
+        let map = net.vpn_peer_ips.read().await.clone();
+        assert_eq!(map.get("endpoint-stay"), Some(&stay_ip));
+        assert_eq!(map.get("endpoint-gone"), None);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn refresh_keeps_last_known_good_when_roster_empties() {
