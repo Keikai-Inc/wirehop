@@ -10,9 +10,11 @@ Read this before changing anything in the `[patch.crates-io]` block in the root
 
 ## What is in the fork
 
-Two patches, **both client-side**. The `iroh-relay` *server* code is untouched:
-`hop host --relay` runs stock upstream logic and interoperates with any iroh
-relay. Only the `iroh` crate is modified (`socket/`, `address_lookup.rs`).
+Three patches. The first two are **client-side** fixes; the third is a new
+builder option. The `iroh-relay` *server* code is untouched: `hop host --relay`
+runs stock upstream logic and interoperates with any iroh relay. Only the
+`iroh` crate is modified (`socket/`, `address_lookup.rs`, `tls.rs`,
+`endpoint.rs`).
 
 ### 1. Relay connection cascade on network change
 
@@ -44,6 +46,32 @@ they tried to hole-punch to it. For WireHop this meant advertising its own
 `100.64/10` overlay address as a reachable path, so peers punched back through
 the tunnel those addresses belong to. Fix applies the same filter in
 `store_direct_addresses`.
+
+### 3. `Builder::crypto_provider` (post-quantum key exchange)
+
+Upstream 0.97 builds both QUIC TLS configs (`iroh/src/tls.rs`, client and
+server) with rustls' `ring` provider and offers no way to pass another. `ring`
+has no ML-KEM, so every connection negotiated classical `X25519`.
+`Builder::crypto_provider(Arc<rustls::crypto::CryptoProvider>)` sets the
+provider both configs use; without it the endpoint stays on `ring`.
+`iroh/tests/pq_kex.rs` covers the four dialer/acceptor combinations
+(aws-lc-rs with aws-lc-rs negotiates `X25519MLKEM768`; any `ring` end gives
+`X25519`). The relay's HTTPS client (`iroh-relay/src/tls.rs`) still uses
+`ring`; it only carries already-encrypted QUIC.
+
+`hop_net::EndpointOptions::crypto_provider` sets it for every endpoint
+`hop_net::bind` makes, defaulting to `hop_net::pq_crypto_provider()` (rustls'
+aws-lc-rs provider with `prefer-post-quantum`). Its ClientHello carries an
+`X25519MLKEM768` and an `X25519` key share, so a peer on an older (ring) build
+completes on `X25519` with no HelloRetryRequest; mixed fleets interoperate,
+those connections are classical. Tests:
+`hop-net` `default_endpoints_negotiate_hybrid_post_quantum_kex` and
+`default_endpoint_falls_back_to_x25519_with_a_classic_peer`. Cost: about
+1.2 KB more ClientHello and 1.1 KB more ServerHello, and `aws-lc-sys` (a C
+build: CMake, NASM on x86 Windows) back in the dependency tree; the cross
+builds already set `AWS_LC_SYS_CMAKE_BUILDER=1`.
+
+The option applies unchanged to upstream 1.x, so it can go up as a third PR.
 
 ## Why three crates are patched
 
@@ -86,7 +114,8 @@ cargo test --manifest-path vendor/iroh-docs/Cargo.toml --lib actor_tasks_joinset
 
 | Branch | SHA | Base | Purpose |
 |---|---|---|---|
-| `hop-relay-fix-0.97-closedrain` | `98b08a4` | `hop-relay-fix-0.97` | **What WireHop currently pins.** The branch below plus one commit: the relay actor's `close_all_active_relays` drains with `join_next` and logs cancelled/panicked tasks, instead of `JoinSet::join_all`, which panicked ("task N was cancelled") when an endpoint closed during a runtime shutdown — a SIGABRT under `panic = "abort"` |
+| `hop-relay-fix-0.97-closedrain-pq` | `800d1e9` | `hop-relay-fix-0.97-closedrain` | **What WireHop currently pins.** The branch below plus `Builder::crypto_provider` (patch 3 above) and its `tests/pq_kex.rs`. iroh's 94 lib tests and the 4 `pq_kex` tests pass; no new clippy warnings |
+| `hop-relay-fix-0.97-closedrain` | `98b08a4` | `hop-relay-fix-0.97` | The previous pin. The branch below plus one commit: the relay actor's `close_all_active_relays` drains with `join_next` and logs cancelled/panicked tasks, instead of `JoinSet::join_all`, which panicked ("task N was cancelled") when an endpoint closed during a runtime shutdown — a SIGABRT under `panic = "abort"` |
 | `hop-relay-fix-0.97` | `ff74c6b` | v0.97.0 | The previous pin. Original commits |
 | `wirehop-patches-0.97` | `6a9360fc1e` | v0.97.0 | Same code, cleaned-up messages. Drop-in replacement for the above |
 | `relay-cascade-fix` | `493faadda5` | `main` (1.1) | Upstream PR #1 |

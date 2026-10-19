@@ -38,6 +38,11 @@ iroh = { version = "0.97", default-features = false, features = ["address-lookup
 iroh-docs = { version = "0.97", default-features = false, features = ["fs-store"] }
 iroh-gossip = { version = "0.97", default-features = false, features = ["net"] }
 iroh-blobs = { version = "0.99", default-features = false, features = ["fs-store"] }
+# The TLS crypto provider for iroh's QUIC handshake (hop_net::EndpointOptions):
+# rustls' aws-lc-rs provider is the one with the hybrid post-quantum
+# X25519MLKEM768 group; `prefer-post-quantum` offers it first. Same 0.23 line
+# iroh uses, so the provider type is the one its Builder takes.
+rustls = { version = "0.23.33", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 
 # Async runtime
 tokio = { version = "1", features = ["macros", "net", "process", "rt", "rt-multi-thread", "sync", "time", "signal"] }
@@ -112,13 +117,14 @@ tempfile = "3"
 # publishing is blocked by it, and the measured cost of moving to upstream 1.1.
 #
 # Redirect iroh AND its sibling workspace crates (iroh-base, iroh-relay) to our
-# fork: upstream iroh 0.97.0 + the macOS relay-connection-cascade fix. All three
+# fork: upstream iroh 0.97.0 + the macOS relay-connection-cascade fix +
+# `Builder::crypto_provider` (hybrid post-quantum key exchange). All three
 # must be patched together — iroh-docs/blobs/gossip pull iroh-base/iroh-relay
 # from crates.io, and mixing those with the fork's copies yields two iroh_base
 # versions (PublicKey type mismatch).
-iroh = { git = "https://github.com/thedracle/iroh.git", branch = "hop-relay-fix-0.97-closedrain" }
-iroh-base = { git = "https://github.com/thedracle/iroh.git", branch = "hop-relay-fix-0.97-closedrain" }
-iroh-relay = { git = "https://github.com/thedracle/iroh.git", branch = "hop-relay-fix-0.97-closedrain" }
+iroh = { git = "https://github.com/thedracle/iroh.git", branch = "hop-relay-fix-0.97-closedrain-pq" }
+iroh-base = { git = "https://github.com/thedracle/iroh.git", branch = "hop-relay-fix-0.97-closedrain-pq" }
+iroh-relay = { git = "https://github.com/thedracle/iroh.git", branch = "hop-relay-fix-0.97-closedrain-pq" }
 # noq-proto (n0's quinn fork, the QUIC engine under iroh 0.97) vendored + patched:
 # SentPacket.largest_acked was an FxHashMap<PathId,u64> allocated per sent packet
 # and retained ×concurrent-paths → a multi-GB leak under multipath. Our copy makes

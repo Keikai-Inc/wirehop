@@ -4,9 +4,14 @@
 //! never advertises overlay ranges, mDNS local discovery, and a bounded wait for
 //! the relay. [`connect`] dials with a relay hint, the last direct path the
 //! peer was reached on, and a timeout. Nothing here knows any application ALPN.
+//!
+//! Handshakes use [`pq_crypto_provider`] by default: hybrid post-quantum
+//! `X25519MLKEM768` key exchange with peers that have it, classical `X25519`
+//! with peers that do not.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -68,6 +73,18 @@ pub fn transport_config() -> QuicTransportConfig {
         .build()
 }
 
+/// rustls' aws-lc-rs provider, which offers the hybrid post-quantum
+/// `X25519MLKEM768` key share first and an `X25519` one beside it.
+///
+/// Two endpoints on it negotiate `X25519MLKEM768`. A peer whose provider lacks
+/// ML-KEM (iroh's `ring` default, as in hop builds before this one) picks the
+/// `X25519` share from the same ClientHello, or, when it is the dialer, offers
+/// only `X25519`, which this provider accepts: both fall back to classical key
+/// exchange without a retry.
+pub fn pq_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// Which relays an endpoint uses.
 #[derive(Debug, Clone)]
 pub enum Relays {
@@ -106,6 +123,10 @@ pub struct EndpointOptions {
     /// instead of a random one, so addresses peers remember stay valid across
     /// restarts. `None` keeps iroh's default (random) binding.
     pub port: Option<u16>,
+    /// TLS crypto provider for the QUIC handshake, both directions. Its
+    /// key-exchange groups decide what a connection can negotiate. Defaults to
+    /// [`pq_crypto_provider`].
+    pub crypto_provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
 impl Default for EndpointOptions {
@@ -116,6 +137,7 @@ impl Default for EndpointOptions {
             online_timeout: Duration::from_secs(10),
             local_discovery: true,
             port: None,
+            crypto_provider: pq_crypto_provider(),
         }
     }
 }
@@ -128,6 +150,7 @@ pub async fn bind(secret_key: SecretKey, opts: &EndpointOptions) -> Result<Endpo
         .relay_mode(opts.relays.mode())
         .transport_config(transport_config())
         .addr_filter(overlay_addr_filter())
+        .crypto_provider(opts.crypto_provider.clone())
         .alpns(opts.alpns.clone());
     if let Some(port) = opts.port {
         use iroh::endpoint::BindOpts;
@@ -329,7 +352,7 @@ mod tests {
             alpns: vec![ALPN.to_vec()],
             online_timeout: Duration::from_secs(1),
             local_discovery: false,
-            port: None,
+            ..Default::default()
         };
         let server = bind(SecretKey::generate(&mut rand::rng()), &opts).await.unwrap();
         let client = bind(SecretKey::generate(&mut rand::rng()), &EndpointOptions { alpns: vec![], ..opts })
@@ -354,5 +377,65 @@ mod tests {
         assert_eq!(recv.read_to_end(64).await.unwrap(), b"ping");
         conn.close(0u32.into(), b"done");
         let _ = accept.await;
+    }
+
+    /// The key-exchange group each end of a fresh connection negotiated, with
+    /// `server_provider` accepting and `client_provider` dialing.
+    async fn negotiated_groups(
+        server_provider: Arc<rustls::crypto::CryptoProvider>,
+        client_provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> (rustls::NamedGroup, rustls::NamedGroup) {
+        const ALPN: &[u8] = b"hop-net-kex/1";
+        fn group(conn: &Connection) -> rustls::NamedGroup {
+            conn.handshake_data()
+                .unwrap()
+                .downcast::<noq_proto::crypto::rustls::HandshakeData>()
+                .unwrap()
+                .negotiated_key_exchange_group
+        }
+        let opts = |alpns: Vec<Vec<u8>>, crypto_provider| EndpointOptions {
+            relays: Relays::Disabled,
+            alpns,
+            online_timeout: Duration::from_secs(1),
+            local_discovery: false,
+            port: None,
+            crypto_provider,
+        };
+        let server = bind(SecretKey::generate(&mut rand::rng()), &opts(vec![ALPN.to_vec()], server_provider))
+            .await
+            .unwrap();
+        let client = bind(SecretKey::generate(&mut rand::rng()), &opts(vec![], client_provider)).await.unwrap();
+        let server_addr = server.addr();
+        let accept = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let g = group(&conn);
+            conn.closed().await;
+            g
+        });
+        let conn = tokio::time::timeout(Duration::from_secs(10), client.connect(server_addr, ALPN))
+            .await
+            .unwrap()
+            .unwrap();
+        let client_group = group(&conn);
+        conn.close(0u32.into(), b"done");
+        (client_group, accept.await.unwrap())
+    }
+
+    fn classic() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
+
+    #[tokio::test]
+    async fn default_endpoints_negotiate_hybrid_post_quantum_kex() {
+        let pq = EndpointOptions::default().crypto_provider;
+        let both = (rustls::NamedGroup::X25519MLKEM768, rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(negotiated_groups(pq.clone(), pq).await, both);
+    }
+
+    #[tokio::test]
+    async fn default_endpoint_falls_back_to_x25519_with_a_classic_peer() {
+        let classical = (rustls::NamedGroup::X25519, rustls::NamedGroup::X25519);
+        assert_eq!(negotiated_groups(classic(), pq_crypto_provider()).await, classical, "classic acceptor");
+        assert_eq!(negotiated_groups(pq_crypto_provider(), classic()).await, classical, "classic dialer");
     }
 }

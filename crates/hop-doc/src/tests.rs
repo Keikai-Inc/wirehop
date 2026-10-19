@@ -13,6 +13,7 @@ async fn node(dir: &Path) -> (DocStack, Router) {
         online_timeout: Duration::from_secs(1),
         local_discovery: false,
         port: None,
+        ..Default::default()
     };
     let ep = hop_net::bind(iroh::SecretKey::generate(&mut rand::rng()), &opts).await.unwrap();
     let stack = DocStack::spawn(ep, dir).await.unwrap();

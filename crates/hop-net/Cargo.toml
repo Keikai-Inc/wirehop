@@ -12,7 +12,13 @@ tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 sha2.workspace = true
+# Crypto provider for the QUIC handshake (post-quantum key exchange).
+rustls.workspace = true
 
 [dev-dependencies]
+# Tests: a ring-only (classic X25519) peer, as older builds are.
+rustls = { workspace = true, features = ["ring"] }
+# Tests: exposes the negotiated key-exchange group in the handshake data.
+noq-proto = { version = "0.16", default-features = false, features = ["__rustls-post-quantum-test"] }
 rand.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

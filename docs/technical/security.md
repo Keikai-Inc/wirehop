@@ -11,6 +11,8 @@ hop's security implementation: cryptographic identity and secrets, the sandbox (
 
 Each hop node (host or client) has a persistent Ed25519 keypair that serves as its identity. The keypair is used by iroh for QUIC/TLS 1.3 mutual authentication -- all connections are end-to-end encrypted.
 
+The TLS 1.3 key exchange is hybrid post-quantum (`X25519MLKEM768`) between nodes that both support it, and classical `X25519` with older builds; signatures (the Ed25519 identity) are not post-quantum. See `hop_net::pq_crypto_provider` and [iroh-fork.md](iroh-fork.md) patch 3.
+
 #### Generation and Storage
 
 On first run, `load_or_generate_identity()` generates a new keypair and persists it to `identity.json`:
