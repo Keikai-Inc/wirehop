@@ -198,23 +198,22 @@ pub async fn authenticate_client(
             }
             // Invite flow: verify the secret.
             // Hold a lock to prevent TOCTOU races (two connections consuming the same invite).
+            // The store lock also covers other processes and concurrent mints.
             let consumed = {
                 let _guard = INVITE_LOCK
                     .lock()
                     .map_err(|e| anyhow!("invite lock poisoned: {e}"))?;
-                let mut invites = PendingInvitesStore::load(config_dir)?;
-                invites.prune_expired(15 * 60);
-
-                let result = invites.try_consume(secret);
-                if result.is_some() {
-                    invites.save(config_dir)?;
-                }
-                result
+                PendingInvitesStore::update(config_dir, |invites| {
+                    invites.prune_expired(15 * 60);
+                    Ok(invites.try_consume(secret))
+                })?
             };
 
             if let Some(consumed) = consumed {
-                // Add to authorized peers
-                let mut peers = peers;
+                // Add to authorized peers. Re-read under the store lock: the
+                // `peers` loaded when this connection arrived may be stale by now
+                // (another member redeemed meanwhile), and saving it would drop
+                // that member.
                 let short_id = remote_id.fmt_short().to_string();
                 let display_name = generate_peer_display_name(
                     &short_id,
@@ -222,19 +221,24 @@ pub async fn authenticate_client(
                     &consumed.role,
                     &consumed.sandbox,
                 );
-                peers.add_peer(
-                    remote_id,
-                    display_name,
-                    consumed.username.clone(),
-                    consumed.role.clone(),
-                    consumed.sandbox.clone(),
-                );
-                // Record the named role (resolves to a RoleDefinition: reach +
-                // confinement). `None` → the peer is governed by the legacy tier.
-                if let Some(p) = peers.peers.iter_mut().find(|p| p.node_id == remote_id.to_string()) {
-                    p.role_name = consumed.role_name.clone();
-                }
-                peers.save(config_dir)?;
+                let admitted = PeersStore::update(config_dir, |peers| {
+                    peers.add_peer(
+                        remote_id,
+                        display_name,
+                        consumed.username.clone(),
+                        consumed.role.clone(),
+                        consumed.sandbox.clone(),
+                    );
+                    // Record the named role (resolves to a RoleDefinition: reach +
+                    // confinement). `None` → the peer is governed by the legacy tier.
+                    let entry = peers.peers.iter_mut().find(|p| p.node_id == remote_id.to_string());
+                    if let Some(p) = entry {
+                        p.role_name = consumed.role_name.clone();
+                        Some(p.clone())
+                    } else {
+                        None
+                    }
+                })?;
 
                 // Clear any stale revocation FIRST: a node that was removed and is
                 // now redeeming a fresh invite must come back. The tombstone
@@ -264,7 +268,7 @@ pub async fn authenticate_client(
                 // member's vIP (`peer/N.vip`, the addr→owner authority the data
                 // plane resolves endpoints by — #3b). Never fail auth on a doc error.
                 if let Some(nd) = netdoc
-                    && let Some(entry) = peers.peers.iter().find(|p| p.node_id == remote_id.to_string())
+                    && let Some(entry) = admitted.as_ref()
                     && let Err(e) = nd.admit_peer(entry).await
                 {
                     tracing::warn!("netdoc: failed to mirror invited peer: {e:#}");
@@ -349,9 +353,8 @@ pub async fn authenticate_client(
                 let username = peers.peer_username(remote_id).map(String::from);
                 let role = peers.peer_role(remote_id);
                 let sandbox = peers.peer_sandbox(remote_id);
-                let mut peers = peers;
-                peers.update_last_seen(remote_id);
-                peers.save(config_dir)?;
+                // Under the store lock, on a fresh read (see the redemption above).
+                PeersStore::update(config_dir, |peers| peers.update_last_seen(remote_id))?;
                 crate::audit::record(
                     crate::audit::AuditEvent::new(
                         crate::audit::AuditCategory::Connection,

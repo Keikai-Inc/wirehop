@@ -2637,13 +2637,17 @@ fn cmd_invite_action(config_dir: &std::path::Path, action: cli::InviteAction) ->
         },
         Err(_) => {
             // No daemon: operate on the store directly.
-            let mut store = PendingInvitesStore::load(config_dir)?;
-            store.prune_expired(15 * 60);
             match &action {
-                cli::InviteAction::List { .. } => AdminResponse::InviteList { invites: store.list(15 * 60) },
+                cli::InviteAction::List { .. } => {
+                    let mut store = PendingInvitesStore::load(config_dir)?;
+                    store.prune_expired(15 * 60);
+                    AdminResponse::InviteList { invites: store.list(15 * 60) }
+                }
                 cli::InviteAction::Revoke { id } => {
-                    let full = store.revoke(id)?;
-                    store.save(config_dir)?;
+                    let full = PendingInvitesStore::update(config_dir, |store| {
+                        store.prune_expired(15 * 60);
+                        store.revoke(id)
+                    })?;
                     AdminResponse::InviteRevoked { id: full }
                 }
             }
@@ -8038,7 +8042,7 @@ fn unix_now_ms() -> u64 {
 }
 
 fn cmd_peers(action: Option<PeersAction>, host_config_dir: &std::path::Path, user_config_dir: &std::path::Path) -> Result<()> {
-    let mut peers = PeersStore::load(host_config_dir)?;
+    let peers = PeersStore::load(host_config_dir)?;
     let hosts = KnownHostsStore::load(user_config_dir)?;
 
     match action {
@@ -8119,8 +8123,7 @@ fn cmd_peers(action: Option<PeersAction>, host_config_dir: &std::path::Path, use
             Ok(())
         }
         Some(PeersAction::Remove { id }) => {
-            if peers.remove_peer(&id) {
-                peers.save(host_config_dir)?;
+            if PeersStore::update(host_config_dir, |peers| peers.remove_peer(&id))? {
                 println!("Peer removed.");
             } else {
                 println!("No peer found matching '{id}'.");
@@ -8153,8 +8156,7 @@ fn cmd_peers(action: Option<PeersAction>, host_config_dir: &std::path::Path, use
                 if hosts.rename_host(&id, name.clone()) {
                     hosts.save(user_config_dir)?;
                     println!("Known host renamed to '{name}'.");
-                } else if peers.rename_peer(&id, name.clone()) {
-                    peers.save(host_config_dir)?;
+                } else if PeersStore::update(host_config_dir, |peers| peers.rename_peer(&id, name.clone()))? {
                     println!("Peer renamed to '{name}' (local only — no daemon to propagate).");
                 } else {
                     println!("No peer or known host found matching '{id}'.");

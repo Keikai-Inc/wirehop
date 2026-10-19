@@ -65,17 +65,11 @@ pub fn handle_admin_request(
             }
             Err(e) => AdminResponse::Error { message: format!("{e:#}") },
         },
-        AdminRequest::RevokeInvite { id } => match invite::PendingInvitesStore::load(config_dir) {
-            Ok(mut store) => match store.revoke(&id) {
-                Ok(full) => match store.save(config_dir) {
-                    Ok(()) => {
-                        log_admin_action(config_dir, "revoke_invite", &full);
-                        AdminResponse::InviteRevoked { id: full }
-                    }
-                    Err(e) => AdminResponse::Error { message: format!("{e:#}") },
-                },
-                Err(e) => AdminResponse::Error { message: format!("{e:#}") },
-            },
+        AdminRequest::RevokeInvite { id } => match invite::PendingInvitesStore::update(config_dir, |store| store.revoke(&id)) {
+            Ok(full) => {
+                log_admin_action(config_dir, "revoke_invite", &full);
+                AdminResponse::InviteRevoked { id: full }
+            }
             Err(e) => AdminResponse::Error { message: format!("{e:#}") },
         },
         AdminRequest::ListPeers => handle_list_peers(config_dir),
@@ -242,39 +236,31 @@ fn handle_list_peers(config_dir: &Path) -> AdminResponse {
 }
 
 fn handle_set_peer_role(config_dir: &Path, node_id_prefix: &str, role_name: &str) -> AdminResponse {
-    match PeersStore::load(config_dir) {
-        Ok(mut store) => {
-            let mut found = false;
-            for p in store.peers.iter_mut().filter(|p| p.node_id.starts_with(node_id_prefix)) {
-                p.role_name = Some(role_name.to_string());
-                found = true;
-            }
+    let updated = PeersStore::update(config_dir, |store| {
+        let mut found = false;
+        for p in store.peers.iter_mut().filter(|p| p.node_id.starts_with(node_id_prefix)) {
+            p.role_name = Some(role_name.to_string());
+            found = true;
+        }
+        found
+    });
+    match updated {
+        Ok(found) => {
             if found {
-                if let Err(e) = store.save(config_dir) {
-                    return AdminResponse::Error { message: format!("updated but failed to save: {e}") };
-                }
                 log_admin_action(config_dir, "set_peer_role", &format!("{node_id_prefix} -> {role_name}"));
             }
             // The post-admin reconcile hook mirrors the change into the document,
             // which re-resolves role-derived reach network-wide.
             AdminResponse::PeerRoleUpdated { success: found }
         }
-        Err(e) => AdminResponse::Error { message: format!("failed to load peers: {e}") },
+        Err(e) => AdminResponse::Error { message: format!("failed to update peers: {e}") },
     }
 }
 
 fn handle_rename_peer(config_dir: &Path, node_id_prefix: &str, name: String) -> AdminResponse {
-    match PeersStore::load(config_dir) {
-        Ok(mut store) => {
-            let success = store.rename_peer(node_id_prefix, name);
-            if success
-                && let Err(e) = store.save(config_dir)
-            {
-                return AdminResponse::Error { message: format!("renamed but failed to save: {e}") };
-            }
-            AdminResponse::PeerRenamed { success }
-        }
-        Err(e) => AdminResponse::Error { message: format!("failed to load peers: {e}") },
+    match PeersStore::update(config_dir, |store| store.rename_peer(node_id_prefix, name)) {
+        Ok(success) => AdminResponse::PeerRenamed { success },
+        Err(e) => AdminResponse::Error { message: format!("failed to update peers: {e}") },
     }
 }
 
@@ -298,21 +284,15 @@ pub fn upserted_peer_full_id(config_dir: &Path, request: &AdminRequest) -> Optio
 }
 
 fn handle_remove_peer(config_dir: &Path, node_id_prefix: &str) -> AdminResponse {
-    match PeersStore::load(config_dir) {
-        Ok(mut store) => {
-            let success = store.remove_peer(node_id_prefix);
+    match PeersStore::update(config_dir, |store| store.remove_peer(node_id_prefix)) {
+        Ok(success) => {
             if success {
-                if let Err(e) = store.save(config_dir) {
-                    return AdminResponse::Error {
-                        message: format!("removed but failed to save: {e}"),
-                    };
-                }
                 log_admin_action(config_dir, "remove_peer", node_id_prefix);
             }
             AdminResponse::PeerRemoved { success }
         }
         Err(e) => AdminResponse::Error {
-            message: format!("failed to load peers: {e}"),
+            message: format!("failed to update peers: {e}"),
         },
     }
 }

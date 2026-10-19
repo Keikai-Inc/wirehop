@@ -91,3 +91,22 @@ A root process that does three things for one uid, over a unix socket:
 - hop's privsep monitor uses the same validation, device creation, DNS bind
   and fd framing (`privsep::monitor_create_tun` etc. call into it); its wire
   protocol with the worker is unchanged.
+
+## Concurrent admin writes (fixed with this extraction)
+
+`vpn-three-node.sh` (in the gate) brings up a founder and two members that
+ask for their node-tier invites and redeem them at the same time, as Slade's
+first driver did. Before the fix it lost a member in 5 of 12 runs (Slade saw
+about one in three), by two routes with one cause, an unlocked
+load-modify-save of the daemon's JSON stores:
+
+| Route | Evidence (founder's log, `hop debug net-stats`) |
+|---|---|
+| Two `fleet-invite`s served in the same millisecond on parallel blocking threads each loaded `pending_invites.json`, added one invite and saved; one invite vanished | `Fleet invite created` twice at .683649/.683659, then `Invalid invite from peer <c>`; c founded a warren of its own |
+| Two redemptions each loaded `peers.json` when their connection arrived and saved it with only themselves added; the next admin mutation reconciled the dropped member out (revoked), so its addresses left every roster | `peers.json` holds one member; `Authorized peer <b> via netdoc replica`; after `role create`, `in_drop_unknown_peer` climbs on every node and b reaches nobody |
+
+`config::with_store_lock` (an `flock` on `<config>/.<store>.lock`) now
+serialises every read-modify-write of `pending_invites.json` (mint, redeem,
+revoke) and `peers.json` (redeem, last-seen, rename, role, remove) across
+threads and processes, through `PendingInvitesStore::update` and
+`PeersStore::update`. Unit tests race 16–24 writers and fail without the lock.

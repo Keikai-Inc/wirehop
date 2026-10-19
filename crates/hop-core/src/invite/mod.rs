@@ -173,6 +173,18 @@ impl PendingInvitesStore {
         Ok(Self(hop_invite::PendingStore::load(&config_dir.join("pending_invites.json"))?))
     }
 
+    /// Load, apply `f`, save, all under the `pending_invites` store lock (see
+    /// [`crate::config::with_store_lock`]). Minting, redeeming and revoking
+    /// all go through here, so concurrent ones never drop each other's change.
+    pub fn update<R>(config_dir: &Path, f: impl FnOnce(&mut PendingInvitesStore) -> Result<R>) -> Result<R> {
+        crate::config::with_store_lock(config_dir, "pending_invites", || {
+            let mut store = PendingInvitesStore::load(config_dir)?;
+            let r = f(&mut store)?;
+            store.save(config_dir)?;
+            Ok(r)
+        })
+    }
+
     pub fn save(&self, config_dir: &Path) -> Result<()> {
         let path = config_dir.join("pending_invites.json");
         crate::config::write_shared_file(&path, &self.0.to_json()?)?;
@@ -500,8 +512,6 @@ pub fn generate_invite_with_tier(
     }
 
     // Store the pending invite (verifier only); the secret goes in the token.
-    let mut store = PendingInvitesStore::load(config_dir)?;
-    store.prune_expired(expiry_secs);
     let meta = InviteMeta {
         tier,
         username: username.map(String::from),
@@ -509,8 +519,10 @@ pub fn generate_invite_with_tier(
         role_name: role_name.clone(),
         sandbox: sandbox.clone(),
     };
-    let secret_hex = store.mint(meta, expiry_secs, max_uses);
-    store.save(config_dir)?;
+    let secret_hex = PendingInvitesStore::update(config_dir, |store| {
+        store.prune_expired(expiry_secs);
+        Ok(store.mint(meta, expiry_secs, max_uses))
+    })?;
 
     // Build the token: only what the client needs to dial the host and prove
     // the secret. Username, role and sandbox live in the pending store; the
@@ -560,6 +572,53 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// Concurrent mints (the daemon serves admin requests on parallel blocking
+    /// threads) each keep their invite. Unlocked, two `fleet-invite`s at the
+    /// same millisecond kept one and the other member's join was "Invalid
+    /// invite" (vpn-three-node.sh, 2026-10-19).
+    #[test]
+    fn concurrent_mints_and_redemptions_lose_no_invite() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = iroh::SecretKey::from_bytes(&[3; 32]).public();
+        let tokens: Vec<String> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..16)
+                .map(|_| {
+                    let (dir, public) = (dir.path(), &public);
+                    s.spawn(move || {
+                        generate_invite_with_role(
+                            public, dir, None, None, None, PeerRole::Peer, None, 3600, SandboxPolicy::default(), None,
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(PendingInvitesStore::load(dir.path()).unwrap().invites.len(), 16);
+        // Redeem half while minting more: every redemption succeeds and the
+        // new invites all stay.
+        std::thread::scope(|s| {
+            for t in &tokens[..8] {
+                let dir = dir.path();
+                s.spawn(move || {
+                    let secret = decode_invite(t).unwrap().secret;
+                    let got = PendingInvitesStore::update(dir, |st| Ok(st.try_consume(secret.as_bytes()))).unwrap();
+                    assert!(got.is_some(), "a minted invite was lost");
+                });
+            }
+            for _ in 0..8 {
+                let (dir, public) = (dir.path(), &public);
+                s.spawn(move || {
+                    generate_invite_with_role(
+                        public, dir, None, None, None, PeerRole::Peer, None, 3600, SandboxPolicy::default(), None,
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(PendingInvitesStore::load(dir.path()).unwrap().invites.len(), 16);
+    }
+
     use super::*;
 
     #[test]

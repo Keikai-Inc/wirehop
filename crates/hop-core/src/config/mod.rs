@@ -48,6 +48,53 @@ pub fn write_secret_file(path: &Path, data: &str) -> Result<()> {
     Ok(())
 }
 
+/// Run a read-modify-write of the shared store `store` (`peers`,
+/// `pending_invites`, …) under an exclusive lock on `<config>/.<store>.lock`,
+/// across threads and processes (`flock`). The daemon serves admin requests and
+/// invite redemptions concurrently and the CLI writes some stores directly; an
+/// unlocked load→modify→save lost the other writer's change: two concurrent
+/// `fleet-invite`s kept one invite, and a stale `peers.json` saved by one
+/// connection dropped a member another had just admitted, which the next
+/// admin reconcile then revoked from the warren.
+///
+/// Best-effort on the lock file itself: if it cannot be opened (a read-only
+/// config dir, a file owned by another user), `f` runs unlocked, as before.
+pub fn with_store_lock<R>(config_dir: &Path, store: &str, f: impl FnOnce() -> Result<R>) -> Result<R> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = config_dir.join(format!(".{store}.lock"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o666)
+            .open(&path)
+            .or_else(|_| std::fs::File::open(&path));
+        let guard = match file {
+            Ok(file) => match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive) {
+                Ok(g) => Some(g),
+                Err((_, e)) => {
+                    tracing::debug!("store lock {}: {e}; continuing unlocked", path.display());
+                    None
+                }
+            },
+            Err(e) => {
+                tracing::debug!("store lock {}: {e}; continuing unlocked", path.display());
+                None
+            }
+        };
+        let r = f();
+        drop(guard);
+        r
+    }
+    #[cfg(not(unix))]
+    {
+        f()
+    }
+}
+
 /// Write a file with group-accessible permissions (0660).
 /// Used for files shared between the daemon and CLI (peers.json, pending_invites.json).
 /// On non-Unix platforms, falls back to a regular write.
@@ -329,6 +376,18 @@ impl PeersStore {
         } else {
             Ok(Self::default())
         }
+    }
+
+    /// Load, apply `f`, save, all under the `peers` store lock (see
+    /// [`with_store_lock`]). The only safe way to change `peers.json` while
+    /// the daemon runs.
+    pub fn update<R>(config_dir: &Path, f: impl FnOnce(&mut PeersStore) -> R) -> Result<R> {
+        with_store_lock(config_dir, "peers", || {
+            let mut store = PeersStore::load(config_dir)?;
+            let r = f(&mut store);
+            store.save(config_dir)?;
+            Ok(r)
+        })
     }
 
     pub fn save(&self, config_dir: &Path) -> Result<()> {
@@ -698,6 +757,29 @@ fn chrono_now() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Concurrent updates (redemptions, last-seen bumps, admin edits) never
+    /// drop each other's peer. Unlocked, a connection saving the peers.json it
+    /// loaded at accept time erased a member admitted meanwhile, and the next
+    /// admin reconcile revoked that member from the warren.
+    #[test]
+    fn concurrent_peer_updates_keep_every_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for n in 0..24u8 {
+                let dir = dir.path();
+                s.spawn(move || {
+                    let key = iroh::SecretKey::from_bytes(&[n + 1; 32]).public();
+                    PeersStore::update(dir, |p| {
+                        p.add_peer(&key, format!("p{n}"), None, PeerRole::Peer, crate::sandbox::SandboxPolicy::default());
+                    })
+                    .unwrap();
+                    PeersStore::update(dir, |p| p.update_last_seen(&key)).unwrap();
+                });
+            }
+        });
+        assert_eq!(PeersStore::load(dir.path()).unwrap().peers.len(), 24);
+    }
+
     use super::*;
 
     #[test]
