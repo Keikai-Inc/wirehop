@@ -1,179 +1,36 @@
-//! MCP stdio server event loop.
-//!
-//! Reads newline-delimited JSON-RPC 2.0 from stdin, dispatches to tools,
-//! writes responses to stdout. All tracing/logging goes to stderr.
+//! MCP stdio server: hop's tools behind the shared server shell
+//! (`hop-mcp-server`), which reads newline-delimited JSON-RPC 2.0 from stdin
+//! and writes responses to stdout. All tracing/logging goes to stderr.
 
-
-use anyhow::{Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use anyhow::Result;
+use hop_mcp_server::{Identity, Tools};
 
 use crate::protocol::*;
 use crate::tools::ToolRegistry;
 
+impl Tools for ToolRegistry {
+    fn list_tools(&self) -> Vec<ToolDefinition> {
+        ToolRegistry::list_tools(self)
+    }
+
+    async fn call_tool(&self, name: &str, args: serde_json::Value) -> ToolCallResult {
+        ToolRegistry::call_tool(self, name, args).await
+    }
+}
+
+/// How `hop mcp` introduces itself.
+pub fn identity() -> Identity {
+    Identity::new("hop-mcp", env!("CARGO_PKG_VERSION"))
+}
+
 /// Run the MCP server, reading from stdin and writing to stdout.
 pub async fn run(registry: &ToolRegistry) -> Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin);
-    let mut line = String::new();
-
-    tracing::info!("MCP server ready, waiting for requests on stdin");
-
-    loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .context("Failed to read from stdin")?;
-
-        if n == 0 {
-            // EOF — client disconnected
-            tracing::info!("stdin closed, shutting down");
-            break;
-        }
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        // Parse JSON-RPC request
-        let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(e) => {
-                let resp = JsonRpcResponse::error(None, PARSE_ERROR, format!("Parse error: {e}"));
-                write_response(&mut stdout, &resp).await?;
-                continue;
-            }
-        };
-
-        // Dispatch
-        let response = dispatch(registry, request).await;
-
-        // Notifications (no id) don't get responses
-        if let Some(ref resp) = response {
-            write_response(&mut stdout, resp).await?;
-        }
-    }
-
-    Ok(())
+    hop_mcp_server::run_stdio(registry, &identity()).await
 }
 
+#[cfg(test)]
 async fn dispatch(registry: &ToolRegistry, request: JsonRpcRequest) -> Option<JsonRpcResponse> {
-    let id = request.id.clone();
-
-    // Notifications have no id — don't respond
-    if id.is_none() {
-        match request.method.as_str() {
-            "notifications/initialized" => {
-                tracing::info!("Client initialized");
-            }
-            "notifications/cancelled" => {
-                tracing::debug!("Client cancelled request");
-            }
-            other => {
-                tracing::debug!("Unknown notification: {other}");
-            }
-        }
-        return None;
-    }
-
-    let response = match request.method.as_str() {
-        "initialize" => handle_initialize(id),
-
-        "tools/list" => handle_tools_list(registry, id),
-
-        "tools/call" => handle_tools_call(registry, id, request.params).await,
-
-        "ping" => JsonRpcResponse::success(id, serde_json::json!({})),
-
-        method => {
-            tracing::warn!("Unknown method: {method}");
-            JsonRpcResponse::error(id, METHOD_NOT_FOUND, format!("Method not found: {method}"))
-        }
-    };
-
-    Some(response)
-}
-
-fn handle_initialize(id: Option<serde_json::Value>) -> JsonRpcResponse {
-    let result = InitializeResult {
-        protocol_version: "2024-11-05".into(),
-        capabilities: ServerCapabilities {
-            tools: ToolsCapability {},
-        },
-        server_info: ServerInfo {
-            name: "hop-mcp".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-        },
-    };
-
-    match serde_json::to_value(result) {
-        Ok(v) => JsonRpcResponse::success(id, v),
-        Err(e) => JsonRpcResponse::error(id, INTERNAL_ERROR, format!("serialize error: {e}")),
-    }
-}
-
-fn handle_tools_list(
-    registry: &ToolRegistry,
-    id: Option<serde_json::Value>,
-) -> JsonRpcResponse {
-    let tools = registry.list_tools();
-    let result = ToolsListResult { tools };
-    match serde_json::to_value(result) {
-        Ok(v) => JsonRpcResponse::success(id, v),
-        Err(e) => JsonRpcResponse::error(id, INTERNAL_ERROR, format!("serialize error: {e}")),
-    }
-}
-
-async fn handle_tools_call(
-    registry: &ToolRegistry,
-    id: Option<serde_json::Value>,
-    params: Option<serde_json::Value>,
-) -> JsonRpcResponse {
-    let params = match params {
-        Some(p) => p,
-        None => {
-            return JsonRpcResponse::error(id, INVALID_PARAMS, "Missing params");
-        }
-    };
-
-    let tool_name = match params.get("name").and_then(|v| v.as_str()) {
-        Some(name) => name.to_string(),
-        None => {
-            return JsonRpcResponse::error(id, INVALID_PARAMS, "Missing tool name");
-        }
-    };
-
-    let arguments = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or(serde_json::json!({}));
-
-    tracing::info!("tools/call: {tool_name}");
-
-    let result = registry.call_tool(&tool_name, arguments).await;
-    match serde_json::to_value(result) {
-        Ok(v) => JsonRpcResponse::success(id, v),
-        Err(e) => JsonRpcResponse::error(id, INTERNAL_ERROR, format!("serialize error: {e}")),
-    }
-}
-
-async fn write_response(
-    stdout: &mut tokio::io::Stdout,
-    response: &JsonRpcResponse,
-) -> Result<()> {
-    let json = serde_json::to_string(response).context("Failed to serialize response")?;
-    stdout
-        .write_all(json.as_bytes())
-        .await
-        .context("Failed to write to stdout")?;
-    stdout
-        .write_all(b"\n")
-        .await
-        .context("Failed to write newline")?;
-    stdout.flush().await.context("Failed to flush stdout")?;
-    Ok(())
+    hop_mcp_server::dispatch(registry, &identity(), request).await
 }
 
 #[cfg(test)]

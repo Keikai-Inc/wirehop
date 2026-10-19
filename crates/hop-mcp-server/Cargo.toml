@@ -1,0 +1,17 @@
+[package]
+name = "hop-mcp-server"
+description = "The MCP server shell: JSON-RPC 2.0 types and a newline-delimited stdio loop over a caller's tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["io-std", "io-util"] }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

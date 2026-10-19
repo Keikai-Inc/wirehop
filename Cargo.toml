@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hop-cli", "crates/hop-core", "crates/hop-invite", "crates/hop-net", "crates/hop-vpn", "crates/hop-privhelper", "crates/hop-transfer", "crates/hop-doc", "crates/hop-ext-echo", "crates/hop-mcp", "crates/hop-vt"]
+members = ["crates/hop-cli", "crates/hop-core", "crates/hop-invite", "crates/hop-net", "crates/hop-vpn", "crates/hop-privhelper", "crates/hop-transfer", "crates/hop-doc", "crates/hop-ext-echo", "crates/hop-mcp", "crates/hop-mcp-server", "crates/hop-vt"]
 resolver = "2"
 
 [workspace.package]
@@ -18,6 +18,7 @@ hop-privhelper = { path = "crates/hop-privhelper" }
 hop-transfer = { path = "crates/hop-transfer" }
 hop-doc = { path = "crates/hop-doc" }
 hop-mcp = { path = "crates/hop-mcp" }
+hop-mcp-server = { path = "crates/hop-mcp-server" }
 hop-vt = { path = "crates/hop-vt", package = "wirehop-vt" }
 
 # Networking

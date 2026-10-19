@@ -2190,6 +2190,7 @@ dependencies = [
  "chrono",
  "cron",
  "hop-core",
+ "hop-mcp-server",
  "iroh",
  "nix 0.29.0",
  "reqwest 0.12.28",
@@ -2197,6 +2198,17 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hop-mcp-server"
+version = "0.9.40"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

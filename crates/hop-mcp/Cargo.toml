@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 hop-core.workspace = true
+# The JSON-RPC types and stdio loop, shared with Slade's `slade mcp`.
+hop-mcp-server.workspace = true
 iroh.workspace = true
 tokio.workspace = true
 serde.workspace = true

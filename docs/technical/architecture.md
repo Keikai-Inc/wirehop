@@ -17,6 +17,7 @@ crates/
   hop-cli/              # Binary crate (binary name: "hop")
   hop-core/             # Library crate (networking, PTY, auth, config, protocol)
   hop-mcp/              # MCP server + JS runtime for orchestration
+  hop-mcp-server/       # MCP protocol shell (types + stdio loop), shared with Slade
 ```
 
 Workspace-level settings in the root `Cargo.toml`:
@@ -120,8 +121,8 @@ MCP (Model Context Protocol) server with an embedded QuickJS JavaScript runtime 
 | Module | Purpose |
 |---|---|
 | `lib.rs` | Public re-exports |
-| `server.rs` | MCP server (JSON-RPC over stdio) |
-| `protocol.rs` | MCP message types |
+| `server.rs` | hop's tools behind the `hop-mcp-server` shell (JSON-RPC over stdio) |
+| `protocol.rs` | MCP message types (re-exported from `hop-mcp-server`) |
 | `policy.rs` | MCP capability policies |
 | `audit.rs` | MCP audit logging (mcp_audit.jsonl) |
 | `cron.rs` | Cron job scheduler |
@@ -132,6 +133,17 @@ MCP (Model Context Protocol) server with an embedded QuickJS JavaScript runtime 
 | `capabilities/` | MCP capability definitions |
 | `skills/` | MCP skill handlers |
 | `tools/` | MCP tool handlers |
+
+### Crate: hop-mcp-server
+
+The MCP server shell with no hop types, extracted so Slade's `slade mcp`
+(Slade GOAL.md M8.10) shares it: JSON-RPC 2.0 and MCP message types, a
+`Tools` trait the caller implements (`list_tools`, `call_tool`), and
+`serve` / `run_stdio`, a newline-delimited loop over any reader and writer
+(stdin/stdout in production, in-memory buffers in tests). `initialize`
+echoes a requested protocol version it speaks (2024-11-05, 2025-03-26,
+2025-06-18), answers the newest for any other, and 2024-11-05 when none is
+named (what hop always answered). Depends only on tokio, serde and tracing.
 
 **Key dependencies:**
 
