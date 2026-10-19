@@ -130,6 +130,9 @@ iroh-relay = { git = "https://github.com/thedracle/iroh.git", branch = "hop-rela
 # and retained ×concurrent-paths → a multi-GB leak under multipath. Our copy makes
 # it an inline TinyVec (no per-packet heap alloc for the common 1-2 path case), so
 # multipath can be re-enabled without the bleed. See vendor/noq-proto.
+# Also: an Initial packet never joins a GSO batch whose segment is under 1200
+# bytes (it is padded to 1200, which misaligned the batch; hit by servers when a
+# hybrid post-quantum ClientHello spans two datagrams). In src/connection/mod.rs.
 noq-proto = { path = "vendor/noq-proto" }
 # iroh-docs 0.97.0 vendored + patched: the docs actor spawned a reply-streamer
 # task into a JoinSet for every ListAuthors/ListReplicas/GetMany query and never

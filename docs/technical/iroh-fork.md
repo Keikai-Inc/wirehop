@@ -81,6 +81,27 @@ and `iroh-relay` together. `iroh-docs`/`gossip`/`blobs` pull `iroh-base` and
 `iroh_base` versions and a `PublicKey` type mismatch. Cargo patches a whole git
 workspace, so all three move as a unit.
 
+## Vendored `noq-proto`: Initial packets and GSO batches
+
+`vendor/noq-proto` (the QUIC engine) carries two changes. The first is the
+per-packet multipath allocation fix described in the root `Cargo.toml`. The
+second is in `poll_transmit_path_space` (`src/connection/mod.rs`, marked
+`hop:`): an Initial-space packet does not start a new datagram inside a GSO
+batch whose segment size is under `MIN_INITIAL_SIZE` (1200); the batch is sent
+and the packet starts the next one.
+
+Why: a GSO batch's segment size is its first datagram's length. A server whose
+Initial PTO fires sends short ACK/PING probes first (81 bytes, say), then
+retransmits its ServerHello padded to 1200 bytes as a third datagram of the
+same batch. That datagram overruns the segment, and every datagram after it is
+misaligned: debug builds abort on noq-proto's `datagrams in a GSO batch must be
+aligned to the segment size` assertion; release builds skip the assertion, and
+a batch split at segment boundaries would then cut that datagram in two (not
+observed directly). It showed up with hybrid post-quantum key exchange (patch 3 above), where the
+ClientHello spans two datagrams: Slade's call and node test suites aborted in
+2 of 5 to 6 runs, and in 0 of 10 with the change. Upstream noq-proto 1.3 has
+the same batch logic.
+
 ## Vendored `iroh-docs` (0.97.0 + one backport + one fix)
 
 `vendor/iroh-docs` is a copy of the published `iroh-docs` 0.97.0 with two

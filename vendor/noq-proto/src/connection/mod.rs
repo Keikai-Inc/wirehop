@@ -1404,6 +1404,26 @@ impl Connection {
                     };
                 }
 
+                // hop: an Initial datagram is padded to MIN_INITIAL_SIZE when it is
+                // ack-eliciting. If this GSO batch's segment size is smaller (its first
+                // datagram was a short ACK-only one), that datagram would overrun the
+                // segment and misalign every datagram after it, so end the batch and let
+                // the Initial packet start the next one. Seen on servers whose peer's
+                // ClientHello spans two datagrams (a hybrid post-quantum key share).
+                if transmit.num_datagrams() > 0
+                    && space_id == SpaceId::Initial
+                    && transmit.segment_size() < usize::from(MIN_INITIAL_SIZE)
+                {
+                    return match last_packet_number {
+                        Some(pn) => PollPathSpaceStatus::Send {
+                            last_packet_number: pn,
+                        },
+                        None => PollPathSpaceStatus::NothingToSend {
+                            congestion_blocked: false,
+                        },
+                    };
+                }
+
                 match self.spaces[space_id].for_path(path_id).loss_probes {
                     0 => transmit.start_new_datagram(),
                     _ => {
