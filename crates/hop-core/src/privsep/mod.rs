@@ -13,14 +13,9 @@
 //! `run_tun_fd_probe` implements that gate; it is exercised via the hidden
 //! `hop __privsep-probe` subcommand and must be run as root.
 
-use std::io::{IoSlice, IoSliceMut};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use anyhow::{Context, Result};
-use nix::sys::socket::{
-    recvmsg, sendmsg, socketpair, AddressFamily, ControlMessage, ControlMessageOwned, MsgFlags,
-    SockFlag, SockType,
-};
 
 /// Create a connected `AF_UNIX` `SOCK_STREAM` pair for the monitor↔worker
 /// control channel. (macOS `AF_UNIX` has no `SOCK_SEQPACKET`, so the control
@@ -28,13 +23,7 @@ use nix::sys::socket::{
 /// — no on-disk path, so no third party can connect; the worker inherits one
 /// end across the privilege-dropping exec.
 pub fn control_socketpair() -> Result<(OwnedFd, OwnedFd)> {
-    socketpair(
-        AddressFamily::Unix,
-        SockType::Stream,
-        None,
-        SockFlag::empty(),
-    )
-    .context("creating control socketpair")
+    hop_privhelper::wire::socketpair().context("creating control socketpair")
 }
 
 /// The fixed, closed set of privileged operations the unprivileged worker may
@@ -159,145 +148,9 @@ pub fn monitor_has_cap(cap: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Cap on a single control message (defensive — these are tiny structs).
-const MAX_CTRL_MSG: usize = 64 * 1024;
-
-/// Write all of `buf` to a raw socket fd, looping over short writes.
-fn write_all(sock: RawFd, buf: &[u8]) -> Result<()> {
-    let mut off = 0;
-    while off < buf.len() {
-        let n = unsafe {
-            libc::write(sock, buf[off..].as_ptr() as *const libc::c_void, buf.len() - off)
-        };
-        if n < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e).context("write to control socket");
-        }
-        if n == 0 {
-            anyhow::bail!("control socket closed mid-write");
-        }
-        off += n as usize;
-    }
-    Ok(())
-}
-
-/// Read exactly `buf.len()` bytes from a raw socket fd.
-fn read_exact(sock: RawFd, buf: &mut [u8]) -> Result<()> {
-    let mut off = 0;
-    while off < buf.len() {
-        let n = unsafe {
-            libc::read(sock, buf[off..].as_mut_ptr() as *mut libc::c_void, buf.len() - off)
-        };
-        if n < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e).context("read from control socket");
-        }
-        if n == 0 {
-            anyhow::bail!("control socket closed mid-read");
-        }
-        off += n as usize;
-    }
-    Ok(())
-}
-
-/// Send a length-prefixed, bincode-encoded control message.
-pub fn send_msg<T: serde::Serialize>(sock: RawFd, msg: &T) -> Result<()> {
-    let bytes = bincode::serde::encode_to_vec(msg, bincode::config::standard())
-        .context("encoding control message")?;
-    anyhow::ensure!(bytes.len() <= MAX_CTRL_MSG, "control message too large");
-    write_all(sock, &(bytes.len() as u32).to_be_bytes())?;
-    write_all(sock, &bytes)
-}
-
-/// Receive a length-prefixed, bincode-encoded control message.
-pub fn recv_msg<T: serde::de::DeserializeOwned>(sock: RawFd) -> Result<T> {
-    let mut len_buf = [0u8; 4];
-    read_exact(sock, &mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    anyhow::ensure!(len <= MAX_CTRL_MSG, "control message length {len} exceeds cap");
-    let mut buf = vec![0u8; len];
-    read_exact(sock, &mut buf)?;
-    let (msg, _) = bincode::serde::decode_from_slice(&buf, bincode::config::standard())
-        .context("decoding control message")?;
-    Ok(msg)
-}
-
-/// Send a single file descriptor over `sock` via `SCM_RIGHTS`, with one byte of
-/// in-band data (some platforms require ≥1 real byte alongside the ancillary
-/// data). The kernel duplicates `fd` into the receiver; the sender keeps its own
-/// copy (so it can remain the canonical owner that keeps the device alive).
-pub fn send_fd(sock: RawFd, fd: RawFd) -> Result<()> {
-    let fds = [fd];
-    let cmsgs = [ControlMessage::ScmRights(&fds)];
-    let iov = [IoSlice::new(&[0u8])];
-    sendmsg::<()>(sock, &iov, &cmsgs, MsgFlags::empty(), None).context("sendmsg SCM_RIGHTS")?;
-    Ok(())
-}
-
-/// Receive a single file descriptor sent via [`send_fd`]. Returns an [`OwnedFd`]
-/// so the caller's drop closes it deterministically.
-pub fn recv_fd(sock: RawFd) -> Result<OwnedFd> {
-    use std::os::fd::FromRawFd;
-
-    let mut data = [0u8; 1];
-    let mut iov = [IoSliceMut::new(&mut data)];
-    let mut cmsg_space = nix::cmsg_space!(RawFd);
-    let msg = recvmsg::<()>(sock, &mut iov, Some(&mut cmsg_space), MsgFlags::empty())
-        .context("recvmsg SCM_RIGHTS")?;
-    for cmsg in msg.cmsgs().context("decoding control messages")? {
-        if let ControlMessageOwned::ScmRights(fds) = cmsg
-            && let Some(&fd) = fds.first()
-        {
-            // SAFETY: the kernel just installed this fd into our table.
-            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
-        }
-    }
-    anyhow::bail!("no file descriptor in control message");
-}
-
-/// Send several file descriptors in one `SCM_RIGHTS` message (kept as a single
-/// ancillary block so the receiver gets them atomically, in order). Used by
-/// `SpawnExec`, which hands back stdin/stdout/stderr + a status pipe at once.
-pub fn send_fds(sock: RawFd, fds: &[RawFd]) -> Result<()> {
-    let cmsgs = [ControlMessage::ScmRights(fds)];
-    let count = [fds.len() as u8];
-    let iov = [IoSlice::new(&count)];
-    sendmsg::<()>(sock, &iov, &cmsgs, MsgFlags::empty(), None).context("sendmsg SCM_RIGHTS (n)")?;
-    Ok(())
-}
-
-/// Receive exactly `n` file descriptors sent via [`send_fds`], in order.
-pub fn recv_fds(sock: RawFd, n: usize) -> Result<Vec<OwnedFd>> {
-    use std::os::fd::FromRawFd;
-
-    let mut data = [0u8; 1];
-    let mut iov = [IoSliceMut::new(&mut data)];
-    // Space for up to `n` fds in the ancillary buffer.
-    let mut cmsg_space = vec![0u8; unsafe { libc::CMSG_SPACE((n * std::mem::size_of::<RawFd>()) as u32) } as usize];
-    let msg = recvmsg::<()>(sock, &mut iov, Some(&mut cmsg_space), MsgFlags::empty())
-        .context("recvmsg SCM_RIGHTS (n)")?;
-    let mut out = Vec::with_capacity(n);
-    for cmsg in msg.cmsgs().context("decoding control messages")? {
-        if let ControlMessageOwned::ScmRights(fds) = cmsg {
-            for fd in fds {
-                // SAFETY: the kernel just installed these fds into our table.
-                out.push(unsafe { OwnedFd::from_raw_fd(fd) });
-            }
-        }
-    }
-    anyhow::ensure!(
-        out.len() == n,
-        "expected {n} file descriptors, received {}",
-        out.len()
-    );
-    Ok(out)
-}
+// Framing and fd passing are hop-privhelper's (shared with the standalone
+// helper binary), unchanged on the wire.
+pub use hop_privhelper::wire::{recv_fd, recv_fds, recv_msg, send_fd, send_fds, send_msg};
 
 /// Phase-0 feasibility gate (privsep-node.md §8.1) — parent half.
 ///
@@ -431,63 +284,34 @@ pub fn run_tun_fd_probe_child(sock_fd: RawFd) -> i32 {
 // monitor accepts only a vIP in the warren range and only the :53 bind.
 
 /// Accept a `CreateTun` only for an address in the warren range (100.64.0.0/10).
+/// The check is hop-privhelper's.
 fn validate_create_tun(vip: [u8; 4]) -> Result<()> {
     let addr = std::net::Ipv4Addr::from(vip);
-    anyhow::ensure!(
-        crate::vpn::is_virtual_addr(addr),
-        "refusing CreateTun for {addr}: not in the warren range 100.64.0.0/10"
-    );
-    Ok(())
+    hop_privhelper::validate_create_tun(addr, hop_privhelper::Range::CGNAT.prefix, hop_privhelper::Range::CGNAT)
+        .map(|_| ())
 }
 
 /// Accept a `BindPrivPort` only for MagicDNS port 53 on either the node's own vIP
 /// (Linux) or loopback (macOS serves MagicDNS on `127.0.0.1` — see
-/// `vpn::magicdns_bind_addr`). Both are local-only DNS sockets, never a general
-/// privileged bind.
+/// `vpn::magicdns_bind_addr`). The check is hop-privhelper's.
 fn validate_bind_priv_port(addr: [u8; 4], port: u16) -> Result<()> {
-    anyhow::ensure!(
-        port == 53,
-        "refusing BindPrivPort: only :53 (MagicDNS) is permitted, not :{port}"
-    );
-    let a = std::net::Ipv4Addr::from(addr);
-    anyhow::ensure!(
-        crate::vpn::is_virtual_addr(a) || a == std::net::Ipv4Addr::LOCALHOST,
-        "refusing BindPrivPort: {a} is neither a warren vIP nor loopback"
-    );
-    Ok(())
+    hop_privhelper::validate_bind_dns(std::net::Ipv4Addr::from(addr), port, hop_privhelper::Range::CGNAT)
 }
 
-/// Monitor side of `CreateTun`: validate, then create + configure the device.
+/// Monitor side of `CreateTun`: validate, then create + configure the device
+/// (hop-privhelper: netmask /10, MTU 1280, the /10 route pinned on macOS).
 /// The monitor keeps the returned `Device` alive (so the interface + route
 /// persist across worker restarts) and passes its fd to the worker.
 pub fn monitor_create_tun(vip: [u8; 4]) -> Result<tun::Device> {
-    use tun::AbstractDevice;
     validate_create_tun(vip)?;
-    let addr = std::net::Ipv4Addr::from(vip);
-    let mut config = tun::configure();
-    config
-        .address(addr)
-        .netmask(std::net::Ipv4Addr::new(255, 192, 0, 0))
-        .mtu(crate::vpn::VPN_MTU)
-        .up();
-    let dev = tun::create(&config).map_err(|e| anyhow::anyhow!("create TUN {addr}: {e}"))?;
-    // macOS doesn't auto-install the /10 route on a p2p utun — the monitor (root)
-    // pins it explicitly so warren traffic flows. No-op on Linux.
-    if let Ok(name) = dev.tun_name()
-        && let Err(e) = crate::vpn::ensure_warren_route(&name)
-    {
-        tracing::warn!("privsep: warren route setup on {name} failed: {e:#}");
-    }
-    Ok(dev)
+    hop_privhelper::create_tun(std::net::Ipv4Addr::from(vip), hop_privhelper::Range::CGNAT)
 }
 
 /// Monitor side of `BindPrivPort`: validate (own vIP + :53), then bind. Returns
 /// the bound UDP socket's fd to hand to the worker's MagicDNS loop.
 pub fn monitor_bind_priv_port(addr: [u8; 4], port: u16) -> Result<OwnedFd> {
     validate_bind_priv_port(addr, port)?;
-    let a = std::net::Ipv4Addr::from(addr);
-    let sock = std::net::UdpSocket::bind((a, port)).with_context(|| format!("binding {a}:{port}"))?;
-    Ok(OwnedFd::from(sock))
+    hop_privhelper::bind_dns(std::net::Ipv4Addr::from(addr))
 }
 
 /// Validate a `SpawnSession` before the monitor performs it. `argv[0]` must be
@@ -841,11 +665,7 @@ pub fn spawn_monitor_liveness_watcher() {
 /// worker's copy closes on exit while the monitor's canonical fd keeps the
 /// device alive.
 pub fn worker_tun_from_fd(fd: OwnedFd) -> Result<tun::AsyncDevice> {
-    use std::os::fd::IntoRawFd;
-    let raw = fd.into_raw_fd();
-    let mut config = tun::configure();
-    config.raw_fd(raw);
-    tun::create_as_async(&config).map_err(|e| anyhow::anyhow!("wrapping passed TUN fd: {e}"))
+    hop_vpn::device::tun_from_fd(fd)
 }
 
 /// Acquire the VPN TUN for `addr`: in privsep-worker mode, ask the monitor to
@@ -2109,8 +1929,9 @@ mod tests {
     fn recv_fd_without_message_errors() {
         let (a, b) = control_socketpair().unwrap();
         // Send one byte with NO ancillary fd.
-        let iov = [IoSlice::new(&[0u8])];
-        sendmsg::<()>(a.as_raw_fd(), &iov, &[], MsgFlags::empty(), None).unwrap();
+        let iov = [std::io::IoSlice::new(&[0u8])];
+        nix::sys::socket::sendmsg::<()>(a.as_raw_fd(), &iov, &[], nix::sys::socket::MsgFlags::empty(), None)
+            .unwrap();
         assert!(recv_fd(b.as_raw_fd()).is_err());
     }
 }

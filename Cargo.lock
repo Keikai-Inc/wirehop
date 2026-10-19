@@ -2101,7 +2101,9 @@ dependencies = [
  "hop-doc",
  "hop-invite",
  "hop-net",
+ "hop-privhelper",
  "hop-transfer",
+ "hop-vpn",
  "hostname",
  "ipc-channel",
  "iroh",
@@ -2212,6 +2214,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hop-privhelper"
+version = "0.9.40"
+dependencies = [
+ "anyhow",
+ "bincode 2.0.1",
+ "libc",
+ "nix 0.29.0",
+ "serde",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "tun",
+]
+
+[[package]]
 name = "hop-tap-protocol"
 version = "0.2.29"
 dependencies = [
@@ -2226,6 +2243,23 @@ dependencies = [
  "serde",
  "tempfile",
  "xxhash-rust",
+]
+
+[[package]]
+name = "hop-vpn"
+version = "0.9.40"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "hop-net",
+ "hop-privhelper",
+ "iroh",
+ "nix 0.29.0",
+ "rand 0.9.2",
+ "serde",
+ "tokio",
+ "tracing",
+ "tun",
 ]
 
 [[package]]

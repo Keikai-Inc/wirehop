@@ -213,6 +213,11 @@ denies that peer's next session, with no second admin required.
 
 #### VPN data plane (`hop/vpn/1`)
 
+The data plane is the `hop-vpn` crate and the TUN/DNS privilege is
+`hop-privhelper` ([hop-vpn.md](hop-vpn.md)); `NetDoc` fills its roster from
+the warren document every 5 s and on demand (`refresh_vpn_peer_ips`) and
+answers its hooks (reach, miss resolution, gateway routes, names).
+
 When the VPN is enabled (on by default for new hosts; see below), `NetDoc::enable_vpn`:
 
 1. claims a stable virtual IP in `100.64.0.0/10` (deterministic hash + doc claim),

@@ -8,6 +8,7 @@ license.workspace = true
 hop-vt.workspace = true
 hop-invite = { workspace = true, features = ["legacy-argon2"] }
 hop-net.workspace = true
+hop-vpn.workspace = true
 hop-transfer.workspace = true
 hop-doc.workspace = true
 iroh.workspace = true
@@ -58,6 +59,7 @@ cedar-policy = { version = "4.11.0", default-features = false, features = ["deci
 landlock = { workspace = true }
 
 [target."cfg(unix)".dependencies]
+hop-privhelper.workspace = true
 tun = { version = "0.8.10", features = ["async"] }
 
 [dev-dependencies]

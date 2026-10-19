@@ -139,10 +139,13 @@ where
     if query.qtype != TYPE_A && query.qtype != TYPE_AAAA {
         return Some(build_response(&query, None));
     }
-    let host = query
-        .name
-        .strip_suffix(&format!(".{domain}"))
-        .or_else(|| query.name.strip_suffix(domain).filter(|h| h.is_empty()).map(|_| ""));
+    let host = query.name.strip_suffix(&format!(".{domain}")).or_else(|| {
+        query
+            .name
+            .strip_suffix(domain)
+            .filter(|h| h.is_empty())
+            .map(|_| "")
+    });
     let addr = host.and_then(|h| if h.is_empty() { None } else { lookup(h) });
     Some(build_response(&query, addr))
 }
@@ -214,7 +217,7 @@ mod tests {
 
     #[test]
     fn answers_via_name_with_aaaa_record() {
-        let via6 = crate::vpn::via6_encode(7, Ipv4Addr::new(192, 168, 1, 50));
+        let via6 = crate::via6_encode(7, Ipv4Addr::new(192, 168, 1, 50));
         let p = query_packet_typed(0x55, "192-168-1-50-via-7.acme.hop", TYPE_AAAA);
         let resp = answer(&p, "acme.hop", |h| {
             assert_eq!(h, "192-168-1-50-via-7");
@@ -231,7 +234,7 @@ mod tests {
     fn a_query_for_v6_only_name_is_empty_noerror() {
         // An A query whose resolved address is IPv6 (a via6 name) → name exists
         // but no A record: ANCOUNT 0, RCODE NOERROR (not NXDOMAIN).
-        let via6 = crate::vpn::via6_encode(7, Ipv4Addr::new(192, 168, 1, 50));
+        let via6 = crate::via6_encode(7, Ipv4Addr::new(192, 168, 1, 50));
         let p = query_packet(0x56, "192-168-1-50-via-7.acme.hop");
         let resp = answer(&p, "acme.hop", |_| Some(IpAddr::V6(via6))).unwrap();
         assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0); // ANCOUNT 0
@@ -249,8 +252,10 @@ mod tests {
     #[test]
     fn ignores_names_outside_domain() {
         let p = query_packet(9, "example.com");
-        let resp =
-            answer(&p, "acme.hop", |_| Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)))).unwrap();
+        let resp = answer(&p, "acme.hop", |_| {
+            Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)))
+        })
+        .unwrap();
         // Outside the domain → no answer (NXDOMAIN), lookup not consulted.
         assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0);
     }

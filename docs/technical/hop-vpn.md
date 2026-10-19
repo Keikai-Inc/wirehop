@@ -1,0 +1,93 @@
+# `hop-vpn` and `hop-privhelper`
+
+The VPN data plane and its privileged helper, as library crates. hop runs on
+both (its warren document fills the roster); Slade runs `hop-vpn` on its own
+iroh endpoint with its workspace view as the roster. Neither crate knows about
+sessions, PTYs, exec, transfer, tunnels, warren documents, invites or roles.
+
+## `hop-vpn`
+
+| Module | What |
+|---|---|
+| `lib.rs` | `VPN_ALPN` (`hop/vpn/1`), `VPN_KEEPALIVE`, `VPN_MTU`, packet parsing, CIDR and 4via6 helpers |
+| `Roster` | the tables the data plane reads per packet (below) |
+| `DataPlane` | ingress (`VpnInbound`, a `ProtocolHandler`), egress loop, keepalive, dead-path recovery, `probe`, MagicDNS server loop |
+| `VpnHooks` | what the caller decides: reach, miss resolution, gateway routes, health, names |
+| `device` | `PacketDevice` (TUN or test channel), `create_tun` (privileged), `tun_from_fd` (helper fd), `udp_from_fd`, warren route enforcer |
+| `dns`, `siit`, `magicdns` | MagicDNS wire format and loop, 4via6 translation |
+| `stats` | `NET_STATS` counters (`hop debug net-stats`) |
+
+### Roster
+
+| Table | Read by | Meaning |
+|---|---|---|
+| `peers`: endpoint id → address | ingress, per datagram | the only source a datagram from that endpoint may carry |
+| `routes`: address → `Route { endpoint, relay }` | egress, per packet | where a packet for that address goes |
+| `members`: address → member id | egress reach check | the ids handed to `VpnHooks::reach_allowed` |
+| `local` | ingress | this node's address, the only accepted destination (plus gateway routes) |
+
+- Setters replace a table atomically. **Last-known-good:** an empty table
+  never replaces a non-empty one (returns `false`); an empty rebuild is almost
+  always a sync gap (552d110, 94abcb6). Shrinking to zero is explicit:
+  `remove_member`, `retain_peers`, `clear`.
+- `request_refresh` / `refreshed`: the data plane asks for a rebuild when it
+  sees traffic it cannot place (unknown endpoint, a source that does not
+  match, an unrouted member). Requests coalesce; the caller's loop should
+  also rate-limit (hop: one rebuild per second).
+
+### Mounting on an endpoint
+
+```rust
+let dp = hop_vpn::DataPlane::new(endpoint.clone());          // or with_alpn(..)
+let router = Router::builder(endpoint).accept(hop_vpn::VPN_ALPN, dp.inbound()).spawn();
+dp.roster().set_local(Some(addr));
+dp.roster().replace(table);
+dp.start(Arc::new(tun), Arc::new(MyHooks));                   // attach + egress loop
+```
+
+Bind the endpoint with `hop_net::bind`, or install
+`hop_net::overlay_addr_filter()` yourself: the endpoint must never advertise
+its own `100.64/10` address as a path (1284b6a). The egress loop warns once if
+it does.
+
+### Behaviour kept from hop (each pinned by a test in `dataplane/tests.rs`)
+
+| Behaviour | Origin |
+|---|---|
+| Ingress: roster endpoint, source = its address, destination = us or a permitted gateway route | 1a044d2 |
+| Per-datagram lookup, refresh on a miss | 809d6a8 |
+| Accept seeds `last_rx`; `last_datagram` only on data | 68df8ff, 6c7efb5 |
+| Newest inbound connection per peer wins; the lower id drops its own dial | 3eac3de |
+| Liveness only from received datagrams; 5 s keepalive; no teardown on a transient send error | 36ffef1, ccbea25 |
+| Stale path closed before redial; per-peer `reset_node` cooldown | 9185f7a, 68df8ff |
+| `send_datagram_wait` with a 100 ms cap | 4081600 |
+| `STALE_AFTER` = `DIAL_GRACE` = 12 s, keepalive 5 s, dial 8 s (`timing`) | 68df8ff |
+| Reach fails open while an address is unplaced; delivery still needs a route | 36ffef1 |
+| A removed member is dropped from the next datagram | 1a28fbe |
+
+### Self-repair
+
+`DataPlane::probe(route, timeout)` dials a peer's VPN ALPN. A failed probe
+alone means nothing; pair it with a witness that the peer is up by another
+path. hop's witness is the peer's host endpoint (`NetDoc::vpn_probe_round`,
+`VpnLadder`); a node that shares one endpoint for VPN and documents can use
+"this peer completed a docs or gossip exchange recently".
+
+## `hop-privhelper`
+
+A root process that does three things for one uid, over a unix socket:
+
+| Request | Accepted when | Returns |
+|---|---|---|
+| `CreateTun { addr, prefix }` | `addr` and the whole block `addr/prefix` inside the allowed range (default `100.64.0.0/10`); at most 16 per client | TUN fd; the block is routed to it (macOS `route add`, Linux from the netmask) |
+| `BindDns { addr }` | port 53, `addr` is one of this client's TUN addresses or loopback | UDP socket fd |
+
+- The binary: `hop-privhelper --socket <path> --uid <uid> [--range <cidr>]`.
+  The socket is chowned to the uid, mode 0600; the peer uid is checked on
+  every connection (`SO_PEERCRED` / `getpeereid`).
+- Devices live as long as the client's connection.
+- Client: `hop_privhelper::Client::connect(path)?.create_tun(addr, 16)?`, then
+  `hop_vpn::device::tun_from_fd(fd)`.
+- hop's privsep monitor uses the same validation, device creation, DNS bind
+  and fd framing (`privsep::monitor_create_tun` etc. call into it); its wire
+  protocol with the worker is unchanged.

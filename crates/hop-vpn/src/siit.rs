@@ -126,7 +126,8 @@ pub fn translate_v6_to_v4(pkt: &[u8], new_src: Ipv4Addr, new_dst: Ipv4Addr) -> O
     };
 
     // Translate the upper-layer payload (checksum recompute + ICMP type remap).
-    let new_payload = translate_upper_v6_to_v4(next_header, payload, v6_src, v6_dst, new_src, new_dst)?;
+    let new_payload =
+        translate_upper_v6_to_v4(next_header, payload, v6_src, v6_dst, new_src, new_dst)?;
 
     let total_len = IPV4_MIN_HEADER_LEN + new_payload.len();
     if total_len > u16::MAX as usize {
@@ -185,7 +186,8 @@ pub fn translate_v4_to_v6(pkt: &[u8], new_src: Ipv6Addr, new_dst: Ipv6Addr) -> O
         _ => return None,
     };
 
-    let new_payload = translate_upper_v4_to_v6(v4_proto, payload, v4_src, v4_dst, new_src, new_dst)?;
+    let new_payload =
+        translate_upper_v4_to_v6(v4_proto, payload, v4_src, v4_dst, new_src, new_dst)?;
 
     let mut out = Vec::with_capacity(IPV6_HEADER_LEN + new_payload.len());
     // version 6, traffic class from the v4 DSCP/ECN, flow label 0.
@@ -274,12 +276,12 @@ fn translate_icmp_v6_to_v4(payload: &[u8]) -> Option<Vec<u8>> {
     let mut msg = payload.to_vec();
     let (ty, code) = (msg[0], msg[1]);
     let (new_ty, new_code) = match (ty, code) {
-        (128, _) => (8, code),  // echo request
-        (129, _) => (0, code),  // echo reply
+        (128, _) => (8, code),                         // echo request
+        (129, _) => (0, code),                         // echo reply
         (1, _) => (3, icmp6_unreach_to_v4_code(code)), // dest unreachable
-        (3, _) => (11, code),   // time exceeded
-        (2, _) => (3, 4),       // packet too big → frag needed (DF)
-        _ => return None,       // unsupported type — drop rather than mistranslate
+        (3, _) => (11, code),                          // time exceeded
+        (2, _) => (3, 4),                              // packet too big → frag needed (DF)
+        _ => return None, // unsupported type — drop rather than mistranslate
     };
     msg[0] = new_ty;
     msg[1] = new_code;
@@ -299,11 +301,11 @@ fn translate_icmp_v4_to_v6(payload: &[u8], v6_src: Ipv6Addr, v6_dst: Ipv6Addr) -
     let mut msg = payload.to_vec();
     let (ty, code) = (msg[0], msg[1]);
     let (new_ty, new_code) = match (ty, code) {
-        (8, _) => (128, code), // echo request
-        (0, _) => (129, code), // echo reply
-        (3, 4) => (2, 0),      // frag needed → packet too big
+        (8, _) => (128, code),                         // echo request
+        (0, _) => (129, code),                         // echo reply
+        (3, 4) => (2, 0),                              // frag needed → packet too big
         (3, _) => (1, icmp4_unreach_to_v6_code(code)), // dest unreachable
-        (11, _) => (3, code),  // time exceeded
+        (11, _) => (3, code),                          // time exceeded
         _ => return None,
     };
     msg[0] = new_ty;
@@ -320,10 +322,10 @@ fn translate_icmp_v4_to_v6(payload: &[u8], v6_src: Ipv6Addr, v6_dst: Ipv6Addr) -
 /// Map an ICMPv6 dest-unreachable code to the closest ICMPv4 code (RFC 6145 §5.2).
 fn icmp6_unreach_to_v4_code(code: u8) -> u8 {
     match code {
-        0 => 1, // no route → host unreachable
+        0 => 1,  // no route → host unreachable
         1 => 10, // admin prohibited → comm administratively prohibited
-        3 => 1, // address unreachable → host unreachable
-        4 => 3, // port unreachable → port unreachable
+        3 => 1,  // address unreachable → host unreachable
+        4 => 3,  // port unreachable → port unreachable
         _ => 1,
     }
 }
@@ -331,8 +333,8 @@ fn icmp6_unreach_to_v4_code(code: u8) -> u8 {
 /// Map an ICMPv4 dest-unreachable code to the closest ICMPv6 code (RFC 6145 §4.2).
 fn icmp4_unreach_to_v6_code(code: u8) -> u8 {
     match code {
-        0 | 1 => 0,  // net/host unreachable → no route
-        3 => 4,      // port unreachable → port unreachable
+        0 | 1 => 0,       // net/host unreachable → no route
+        3 => 4,           // port unreachable → port unreachable
         9 | 10 | 13 => 1, // prohibited → admin prohibited
         _ => 0,
     }
@@ -430,7 +432,7 @@ mod tests {
     #[test]
     fn v6_to_v4_udp_header_and_checksum() {
         let v6s = v6("fd68:6f70:7669:6136::1");
-        let v6d = crate::vpn::via6_encode(7, Ipv4Addr::new(192, 168, 1, 50));
+        let v6d = crate::via6_encode(7, Ipv4Addr::new(192, 168, 1, 50));
         let seg = udp_seg_v6(v6s, v6d, 4444, 53, b"hello dns");
         let pkt = build_v6(IP_PROTO_UDP, v6s, v6d, &seg);
 
@@ -446,7 +448,12 @@ mod tests {
         assert!(ipv4_header_checksum_valid(&out), "IPv4 header checksum");
         assert!(out[6] & 0x40 != 0, "DF set");
         // The translated UDP segment must validate against the v4 pseudo-header.
-        assert!(v4_transport_checksum_valid(v4s, v4d, IP_PROTO_UDP, &out[20..]));
+        assert!(v4_transport_checksum_valid(
+            v4s,
+            v4d,
+            IP_PROTO_UDP,
+            &out[20..]
+        ));
         // Payload bytes are preserved.
         assert_eq!(&out[20 + 8..], b"hello dns");
     }
@@ -454,7 +461,7 @@ mod tests {
     #[test]
     fn v6_to_v4_icmp_echo_becomes_type8() {
         let v6s = v6("fd68:6f70:7669:6136::1");
-        let v6d = crate::vpn::via6_encode(7, Ipv4Addr::new(192, 168, 1, 50));
+        let v6d = crate::via6_encode(7, Ipv4Addr::new(192, 168, 1, 50));
         let seg = icmp6_echo(v6s, v6d, 0x1234, 1, b"ping-data");
         let pkt = build_v6(IP_PROTO_ICMPV6, v6s, v6d, &seg);
 
@@ -468,7 +475,14 @@ mod tests {
         // ICMPv4 checksum is over the message only (no pseudo-header).
         assert_eq!(checksum(&out[20..]), 0, "ICMPv4 checksum valid");
         // Echo id/seq/data preserved.
-        assert_eq!(&out[24..], &{ let mut v = vec![0x12u8,0x34,0,1]; v.extend_from_slice(b"ping-data"); v }[..]);
+        assert_eq!(
+            &out[24..],
+            &{
+                let mut v = vec![0x12u8, 0x34, 0, 1];
+                v.extend_from_slice(b"ping-data");
+                v
+            }[..]
+        );
     }
 
     // ── v4→v6 translation ────────────────────────────────────────────────
@@ -516,13 +530,16 @@ mod tests {
         let seg = udp_seg_v4(v4s, v4d, 53, 4444, b"dns reply!");
         let pkt = build_v4(IP_PROTO_UDP, v4s, v4d, &seg);
 
-        let v6s = crate::vpn::via6_encode(7, v4s);
+        let v6s = crate::via6_encode(7, v4s);
         let v6d = v6("fd68:6f70:7669:6136::1");
         let out = translate_v4_to_v6(&pkt, v6s, v6d).expect("translate");
 
         assert_eq!(out[0] >> 4, 6); // IPv6
         assert_eq!(out[6], IP_PROTO_UDP); // next header
-        assert_eq!(u16::from_be_bytes([out[4], out[5]]) as usize, out.len() - 40); // payload len
+        assert_eq!(
+            u16::from_be_bytes([out[4], out[5]]) as usize,
+            out.len() - 40
+        ); // payload len
         assert_eq!(&out[8..24], &v6s.octets());
         assert_eq!(&out[24..40], &v6d.octets());
         assert!(v6_upper_checksum_valid(v6s, v6d, IP_PROTO_UDP, &out[40..]));
@@ -536,7 +553,7 @@ mod tests {
         // A v6→v4→v6 round-trip with the same address mapping must reproduce the
         // original packet bit-for-bit (proves both directions agree).
         let v6s = v6("fd68:6f70:7669:6136::abcd");
-        let v6d = crate::vpn::via6_encode(42, Ipv4Addr::new(10, 0, 0, 7));
+        let v6d = crate::via6_encode(42, Ipv4Addr::new(10, 0, 0, 7));
         let seg = udp_seg_v6(v6s, v6d, 1234, 5678, b"roundtrip payload");
         let original = build_v6(IP_PROTO_UDP, v6s, v6d, &seg);
 
@@ -554,13 +571,18 @@ mod tests {
         let seg = udp_seg_v4(v4s, v4d, 80, 51000, b"abc123");
         let original = build_v4(IP_PROTO_UDP, v4s, v4d, &seg);
 
-        let v6s = crate::vpn::via6_encode(7, v4s);
+        let v6s = crate::via6_encode(7, v4s);
         let v6d = v6("fd68:6f70:7669:6136::1");
         let v6 = translate_v4_to_v6(&original, v6s, v6d).unwrap();
         let back = translate_v6_to_v4(&v6, v4s, v4d).unwrap();
         // Header checksum + transport checksum valid, payload preserved.
         assert!(ipv4_header_checksum_valid(&back));
-        assert!(v4_transport_checksum_valid(v4s, v4d, IP_PROTO_UDP, &back[20..]));
+        assert!(v4_transport_checksum_valid(
+            v4s,
+            v4d,
+            IP_PROTO_UDP,
+            &back[20..]
+        ));
         assert_eq!(&back[28..], b"abc123");
     }
 
@@ -568,8 +590,12 @@ mod tests {
 
     #[test]
     fn rejects_malformed_and_unsupported() {
-        assert!(translate_v6_to_v4(&[0u8; 10], Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED).is_none());
-        assert!(translate_v4_to_v6(&[0u8; 10], Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED).is_none());
+        assert!(
+            translate_v6_to_v4(&[0u8; 10], Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED).is_none()
+        );
+        assert!(
+            translate_v4_to_v6(&[0u8; 10], Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED).is_none()
+        );
         // An IPv6 packet whose next-header is an unsupported protocol is dropped.
         let v6s = v6("fd68:6f70:7669:6136::1");
         let pkt = build_v6(89 /* OSPF */, v6s, v6s, &[0u8; 8]);
@@ -599,7 +625,7 @@ mod tests {
     #[test]
     fn v6_to_v4_tcp_checksum_offset16() {
         let v6s = v6("fd68:6f70:7669:6136::1");
-        let v6d = crate::vpn::via6_encode(3, Ipv4Addr::new(192, 168, 1, 80));
+        let v6d = crate::via6_encode(3, Ipv4Addr::new(192, 168, 1, 80));
         let seg = tcp_seg_v6(v6s, v6d, 50000, 443, b"GET / HTTP/1.1");
         let pkt = build_v6(IP_PROTO_TCP, v6s, v6d, &seg);
         let v4s = Ipv4Addr::new(100, 127, 0, 5);
@@ -607,7 +633,12 @@ mod tests {
         let out = translate_v6_to_v4(&pkt, v4s, v4d).expect("translate");
         assert_eq!(out[9], IP_PROTO_TCP);
         assert!(ipv4_header_checksum_valid(&out));
-        assert!(v4_transport_checksum_valid(v4s, v4d, IP_PROTO_TCP, &out[20..]));
+        assert!(v4_transport_checksum_valid(
+            v4s,
+            v4d,
+            IP_PROTO_TCP,
+            &out[20..]
+        ));
         assert_eq!(&out[20 + 20..], b"GET / HTTP/1.1");
     }
 
@@ -623,27 +654,36 @@ mod tests {
         icmp[2..4].copy_from_slice(&c.to_be_bytes());
         let pkt = build_v4(IP_PROTO_ICMPV4, v4s, v4d, &icmp);
 
-        let v6s = crate::vpn::via6_encode(7, v4s);
+        let v6s = crate::via6_encode(7, v4s);
         let v6d = v6("fd68:6f70:7669:6136::1");
         let out = translate_v4_to_v6(&pkt, v6s, v6d).expect("translate");
         assert_eq!(out[6], IP_PROTO_ICMPV6);
         assert_eq!(out[40], 128, "ICMPv6 echo request type");
-        assert!(v6_upper_checksum_valid(v6s, v6d, IP_PROTO_ICMPV6, &out[40..]));
+        assert!(v6_upper_checksum_valid(
+            v6s,
+            v6d,
+            IP_PROTO_ICMPV6,
+            &out[40..]
+        ));
     }
 
     #[test]
     fn v6_to_v4_icmp_dest_unreachable_port() {
         // ICMPv6 dest-unreachable / port (type 1, code 4) → ICMPv4 (type 3, code 3).
         let v6s = v6("fd68:6f70:7669:6136::1");
-        let v6d = crate::vpn::via6_encode(7, Ipv4Addr::new(192, 168, 1, 50));
+        let v6d = crate::via6_encode(7, Ipv4Addr::new(192, 168, 1, 50));
         let mut icmp = vec![1u8, 4, 0, 0, 0, 0, 0, 0];
         icmp.extend_from_slice(&[0u8; 8]); // (stub embedded packet)
         let pseudo = pseudo_v6_sum(v6s, v6d, icmp.len() as u32, IP_PROTO_ICMPV6);
         let c = csum_fold(csum_add(pseudo, &icmp));
         icmp[2..4].copy_from_slice(&c.to_be_bytes());
         let pkt = build_v6(IP_PROTO_ICMPV6, v6s, v6d, &icmp);
-        let out = translate_v6_to_v4(&pkt, Ipv4Addr::new(100, 127, 0, 9), Ipv4Addr::new(192, 168, 1, 50))
-            .expect("translate");
+        let out = translate_v6_to_v4(
+            &pkt,
+            Ipv4Addr::new(100, 127, 0, 9),
+            Ipv4Addr::new(192, 168, 1, 50),
+        )
+        .expect("translate");
         assert_eq!(out[20], 3, "ICMPv4 dest unreachable");
         assert_eq!(out[21], 3, "ICMPv4 port unreachable code");
         assert_eq!(checksum(&out[20..]), 0, "ICMPv4 checksum valid");
@@ -662,7 +702,7 @@ mod tests {
         seg.extend_from_slice(&[0, 0]); // checksum 0 = "none" in IPv4
         seg.extend_from_slice(b"abc");
         let pkt = build_v4(IP_PROTO_UDP, v4s, v4d, &seg);
-        let v6s = crate::vpn::via6_encode(7, v4s);
+        let v6s = crate::via6_encode(7, v4s);
         let v6d = v6("fd68:6f70:7669:6136::1");
         let out = translate_v4_to_v6(&pkt, v6s, v6d).expect("translate");
         let cks = &out[40 + 6..40 + 8];

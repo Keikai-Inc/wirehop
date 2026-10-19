@@ -9,6 +9,8 @@ WireHop's binary is named `hop`. This file is the working guide for AI agents
 crates/hop-cli/    # Binary crate (thin CLI wrapper, binary name: "hop")
 crates/hop-core/   # Library crate (networking, PTY, auth, config, protocol)
 crates/hop-mcp/    # MCP server + JS runtime bindings
+crates/hop-vpn/    # VPN data plane library (roster, datagrams, MagicDNS, TUN); see docs/technical/hop-vpn.md
+crates/hop-privhelper/ # root helper: TUN + route + DNS bind for one uid (binary + lib)
 crates/hop-vt/     # Terminal emulation
 vendor/            # Vendored crates (see each Cargo.toml for why)
 pkg/               # macOS .pkg installer scripts and plists

@@ -1,0 +1,26 @@
+[package]
+name = "hop-vpn"
+description = "WireHop's VPN data plane: IP packets as QUIC datagrams between iroh endpoints, authenticated against a caller-filled roster, plus MagicDNS and TUN setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hop-net.workspace = true
+iroh.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+serde.workspace = true
+# Zero-copy datagram payloads for QUIC sends (same version iroh uses).
+bytes = "1.11.1"
+
+[target."cfg(unix)".dependencies]
+hop-privhelper.workspace = true
+tun = { version = "0.8.10", features = ["async"] }
+nix.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

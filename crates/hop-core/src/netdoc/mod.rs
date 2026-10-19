@@ -251,52 +251,12 @@ pub struct NetDoc {
     /// that case reconcile is additive-only — it must not revoke peers owned by
     /// other hosts in the shared namespace.
     federated: bool,
-    /// Active TUN device when the VPN is enabled (Phase 3, opt-in). `None` = off.
+    /// The VPN data plane on this endpoint (`hop_vpn`): TUN, roster (ingress
+    /// authentication, egress forwarding and reach-owner tables, all refreshed
+    /// from the document by `refresh_vpn_peer_ips`), live connections, path
+    /// liveness, gateway routes and 4via6 state. Inert until `enable_vpn`.
     #[cfg(unix)]
-    vpn_tun: crate::vpn::TunSlot,
-    /// `endpoint-id-hex → vIP` for ingress authentication (security-audit C2),
-    /// shared with the `VpnInbound` handler; refreshed from the `vpn/` table.
-    #[cfg(unix)]
-    vpn_peer_ips: crate::vpn::VpnPeerIps,
-    /// Egress forwarding cache: vIP → `(endpoint pubkey, relay)`, built on the
-    /// refresh tick. The per-packet forwarder reads this instead of scanning
-    /// iroh-docs (the read-side of the data-plane leak). Doc path is the fallback.
-    #[cfg(unix)]
-    vpn_fwd: crate::vpn::VpnFwd,
-    /// Egress reach cache: vIP → owner node-id, built on the same tick so the
-    /// per-packet reach ACL is a map lookup, not a `list_virtual_ips()` doc scan.
-    #[cfg(unix)]
-    vpn_vip_owner: crate::vpn::VpnVipOwner,
-    /// This host's own vIP (the only legitimate ingress destination).
-    #[cfg(unix)]
-    vpn_local_ip: crate::vpn::VpnLocalIp,
-    /// Signalled by `VpnInbound` when a datagram arrives from a peer whose vIP
-    /// isn't in `vpn_peer_ips` yet; the consumer in `enable_vpn` refreshes the
-    /// map so a just-rebooted peer reconverges fast (rate-limited).
-    #[cfg(unix)]
-    vpn_refresh: crate::vpn::VpnRefresh,
-    /// Live inbound hop/vpn/1 connections (newest per peer), shared with the
-    /// outbound forwarder so replies ride a fresh connection after a peer
-    /// reboot instead of a silently-dead cached dial.
-    #[cfg(unix)]
-    vpn_conns: crate::vpn::VpnConns,
-    /// Per-peer last-inbound-datagram timestamps, shared with `VpnInbound` and
-    /// every pump. The outbound forwarder uses it to detect a silently-dead
-    /// pooled connection (still `Ok` on send, but no replies) and re-dial.
-    #[cfg(unix)]
-    vpn_last_rx: crate::vpn::VpnLastRx,
-    /// Gateway-advertised CIDRs (Tier 1 LAN bridging), shared with the VPN
-    /// inbound pump so a datagram for an advertised subnet is forwarded (the
-    /// kernel NATs it onto the LAN) instead of dropped as "not for our vIP".
-    /// Filled by `set_gateway_cidrs` after the daemon reads `routes.json`; empty
-    /// for a non-gateway node.
-    #[cfg(unix)]
-    vpn_gateway_cidrs: crate::vpn::GatewayCidrs,
-    /// 4via6 SIIT state (Tier 3a — overlapping-subnet routing). Shared between the
-    /// ingress pump (translate v6→v4 for our site) and the outbound forwarder
-    /// (translate a pooled-address reply v4→v6). Empty + inert on a non-via6 node.
-    #[cfg(unix)]
-    vpn_siit: crate::vpn::SiitSlot,
+    vpn: hop_vpn::DataPlane,
     /// Cached Cedar reach engine + when it was built. Rebuilt lazily when older
     /// than `REACH_CACHE_TTL` so the per-packet forwarding path never rebuilds
     /// the policy/entity set inline.
@@ -420,53 +380,17 @@ impl NetDoc {
         };
         let namespace = doc.id();
 
-        #[cfg(unix)]
-        let vpn_tun: crate::vpn::TunSlot = std::sync::Arc::new(tokio::sync::RwLock::new(None));
-        #[cfg(unix)]
-        let vpn_peer_ips: crate::vpn::VpnPeerIps =
-            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
-        #[cfg(unix)]
-        let vpn_fwd: crate::vpn::VpnFwd =
-            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
-        #[cfg(unix)]
-        let vpn_vip_owner: crate::vpn::VpnVipOwner =
-            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
-        #[cfg(unix)]
-        let vpn_local_ip: crate::vpn::VpnLocalIp = std::sync::Arc::new(tokio::sync::RwLock::new(None));
-        #[cfg(unix)]
-        let vpn_refresh: crate::vpn::VpnRefresh = std::sync::Arc::new(tokio::sync::Notify::new());
-        #[cfg(unix)]
-        let vpn_conns: crate::vpn::VpnConns =
-            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
-        #[cfg(unix)]
-        let vpn_last_rx: crate::vpn::VpnLastRx =
-            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
-
         let mut builder = stack.router();
         // The VPN inbound handler is always registered so peers can establish the
-        // hop/vpn/1 path, but it only forwards packets once the TUN slot is set
-        // (i.e. the VPN is explicitly enabled). Off by default → no-op. It
-        // authenticates ingress against the shared peer-IP map (security-audit C2).
+        // hop/vpn/1 path, but it only forwards packets once a device is attached
+        // (the VPN is explicitly enabled). It authenticates ingress against the
+        // roster (security-audit C2).
         #[cfg(unix)]
-        let vpn_gateway_cidrs: crate::vpn::GatewayCidrs =
-            std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
-        #[cfg(unix)]
-        let vpn_siit: crate::vpn::SiitSlot = std::sync::Arc::new(std::sync::RwLock::new(Default::default()));
+        let vpn = hop_vpn::DataPlane::new(endpoint.clone());
         #[cfg(unix)]
         {
-            builder = builder.accept(
-                crate::vpn::VPN_ALPN,
-                crate::vpn::VpnInbound::new(
-                    vpn_tun.clone(),
-                    vpn_peer_ips.clone(),
-                    vpn_local_ip.clone(),
-                    vpn_refresh.clone(),
-                    vpn_conns.clone(),
-                    vpn_last_rx.clone(),
-                    vpn_gateway_cidrs.clone(),
-                    vpn_siit.clone(),
-                ),
-            );
+            vpn.set_fault_check(crate::health::fault_vpn_wedged);
+            builder = builder.accept(crate::vpn::VPN_ALPN, vpn.inbound());
         }
         let router = builder.spawn();
 
@@ -489,25 +413,7 @@ impl NetDoc {
             endpoint,
             federated,
             #[cfg(unix)]
-            vpn_tun,
-            #[cfg(unix)]
-            vpn_peer_ips,
-            #[cfg(unix)]
-            vpn_fwd,
-            #[cfg(unix)]
-            vpn_vip_owner,
-            #[cfg(unix)]
-            vpn_local_ip,
-            #[cfg(unix)]
-            vpn_refresh,
-            #[cfg(unix)]
-            vpn_conns,
-            #[cfg(unix)]
-            vpn_last_rx,
-            #[cfg(unix)]
-            vpn_gateway_cidrs,
-            #[cfg(unix)]
-            vpn_siit,
+            vpn,
             reach_cache: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             validation_mode: std::sync::Mutex::new(
                 env_validation.unwrap_or(ValidationMode::Observe),
@@ -1361,11 +1267,11 @@ impl NetDoc {
         // (a brand-new peer in the ~1s before the next refresh) falls through to
         // the doc resolution and kicks a refresh so the cache converges.
         #[cfg(unix)]
-        if let Some(ep) = self.vpn_fwd.read().await.get(&addr).cloned() {
-            return Ok(Some(ep));
+        if let Some(r) = self.vpn.roster().route(addr) {
+            return Ok(Some((r.endpoint, r.relay)));
         }
         #[cfg(unix)]
-        self.vpn_refresh.notify_one();
+        self.vpn.roster().request_refresh();
 
         // Who owns this vIP? Validated (admin-allocated peer.vip / vouched ip/).
         let owner = self.vip_owner(addr).await;
@@ -1470,7 +1376,7 @@ impl NetDoc {
     /// `routes.json`.
     #[cfg(unix)]
     pub fn set_gateway_routes(&self, routes: Vec<(String, Vec<String>)>) {
-        if let Ok(mut g) = self.vpn_gateway_cidrs.write() {
+        if let Ok(mut g) = self.vpn.gateway_routes().write() {
             *g = routes
                 .into_iter()
                 .map(|(cidr, tags)| crate::vpn::GatewayRouteEntry {
@@ -1525,7 +1431,7 @@ impl NetDoc {
         // the device is fully up; gating on the name wrongly skips forwarding.
         // `setup_gateway` programs the kernel by egress interface + ip_forward and
         // never needs the utun name, so `is_some()` is the correct gate.
-        let tun_up = self.vpn_tun.read().await.is_some();
+        let tun_up = self.vpn.is_up();
         match tun_up {
             true => match crate::privsep::setup_gateway(&gw_routes) {
                 Ok(()) => tracing::info!(
@@ -1718,7 +1624,7 @@ impl NetDoc {
         // This is what carries the data plane once the shared-doc endpoint write
         // is dropped (it is, in `register_vpn_endpoint`); the shared scan above
         // still serves not-yet-upgraded members.
-        let local_ip = *self.vpn_local_ip.read().await;
+        let local_ip = self.vpn.roster().local();
         for (addr, owner) in ip_owner.iter() {
             let own = Some(*addr) == local_ip;
             let sd = if own {
@@ -1767,8 +1673,8 @@ impl NetDoc {
         // harmless: a departed endpoint-id can no longer connect.)
         if map.is_empty() {
             // Revoked peers never survive as "last-known-good".
-            self.vpn_peer_ips.write().await.retain(|_, a| !revoked_addrs.contains(a));
-            let prev_len = self.vpn_peer_ips.read().await.len();
+            self.vpn.roster().retain_peers(|_, a| !revoked_addrs.contains(a));
+            let prev_len = self.vpn.roster().peer_count();
             if prev_len > 0 {
                 tracing::warn!(
                     "netdoc refresh: computed empty vpn_peer_ips but {prev_len} route(s) known — \
@@ -1777,7 +1683,11 @@ impl NetDoc {
                 return;
             }
         }
-        *self.vpn_peer_ips.write().await = map;
+        // Endpoint ids parse here once, off the data path; a malformed one
+        // could never match an authenticated remote anyway.
+        self.vpn.roster().set_peers(
+            map.into_iter().filter_map(|(id, a)| id.parse::<iroh::PublicKey>().ok().map(|pk| (pk, a))).collect(),
+        );
 
         // Egress caches: the per-packet forwarder reads these instead of scanning
         // iroh-docs (the reach `ip/` scan + the endpoint `peer/`/`vpn/` scans that
@@ -1787,15 +1697,14 @@ impl NetDoc {
         // an empty `ip_owner` (transient sync gap) to keep last-known-good, like
         // the `vpn_peer_ips` guard above.
         if !ip_owner.is_empty() {
-            let mut fwd: HashMap<std::net::Ipv4Addr, (iroh::PublicKey, Option<iroh::RelayUrl>)> =
-                HashMap::with_capacity(ip_owner.len());
+            let mut fwd: HashMap<std::net::Ipv4Addr, hop_vpn::Route> = HashMap::with_capacity(ip_owner.len());
             for (addr, owner) in ip_owner.iter() {
-                if let Some(ep) = self.resolve_endpoint_for(*addr, Some(owner.clone())).await {
-                    fwd.insert(*addr, ep);
+                if let Some((endpoint, relay)) = self.resolve_endpoint_for(*addr, Some(owner.clone())).await {
+                    fwd.insert(*addr, hop_vpn::Route { endpoint, relay });
                 }
             }
-            *self.vpn_fwd.write().await = fwd;
-            *self.vpn_vip_owner.write().await = ip_owner;
+            self.vpn.roster().set_routes(fwd);
+            self.vpn.roster().set_members(ip_owner);
         }
 
         // Tier 1 LAN bridging: recompute per-route reach gates on the same tick.
@@ -1808,7 +1717,7 @@ impl NetDoc {
     /// per-packet path — the pump just does a set lookup. No tagged routes → no-op.
     async fn refresh_gateway_acl(&self) {
         // Snapshot (cidr, tags) without holding the std lock across `.await`.
-        let snapshot: Vec<(String, Vec<String>)> = match self.vpn_gateway_cidrs.read() {
+        let snapshot: Vec<(String, Vec<String>)> = match self.vpn.gateway_routes().read() {
             Ok(rs) => rs.iter().map(|r| (r.cidr.clone(), r.tags.clone())).collect(),
             Err(_) => return,
         };
@@ -1833,7 +1742,7 @@ impl NetDoc {
                 allow.insert(cidr.clone(), set);
             }
         }
-        if let Ok(mut routes) = self.vpn_gateway_cidrs.write() {
+        if let Ok(mut routes) = self.vpn.gateway_routes().write() {
             for r in routes.iter_mut() {
                 if let Some(set) = allow.remove(&r.cidr) {
                     r.allowed_vips = set;
@@ -1866,7 +1775,7 @@ impl NetDoc {
         .await;
         if fetched > 0 {
             // Freshly-fetched content is now readable — nudge a refresh to pick it up.
-            self.vpn_refresh.notify_one();
+            self.vpn.roster().request_refresh();
         }
     }
 
@@ -2020,32 +1929,32 @@ impl NetDoc {
         dst_ip: std::net::Ipv4Addr,
         port: Option<u16>,
     ) -> bool {
-        // Each deny path logs WHY (debug) — the reach decision was previously a
-        // silent drop, which made "I'm a member but can't reach anything"
-        // impossible to diagnose without a code change.
-        // Read the vIP→owner mapping from the cache (rebuilt on the 5s refresh tick),
-        // NOT a per-packet `list_virtual_ips()` doc scan. Clone the two owners and
-        // drop the lock before the (async) reach-engine check.
-        let (src_node, dst_node) = {
-            let owners = self.vpn_vip_owner.read().await;
-            (owners.get(&src_ip).cloned(), owners.get(&dst_ip).cloned())
-        };
-        let (src_known, dst_known) = (src_node.is_some(), dst_node.is_some());
-        let (Some(src_node), Some(dst_node)) = (src_node, dst_node) else {
-            // The vIP→owner cache lags peer/role sync (5s refresh tick + notify).
-            // Hard-denying here drops a legitimate member's packets during the
-            // convergence window — the "member but can't reach" footgun. Fail OPEN
-            // and kick a refresh instead of blackholing: the endpoint-resolution
-            // step (lookup_vpn_endpoint) still gates actual delivery, so an unknown
-            // vIP has no endpoint and is dropped there — fail-open here can't
-            // forward to a non-member, it only avoids dropping during sync lag.
-            tracing::debug!(
-                "reach ALLOW(sync) {src_ip}->{dst_ip}: vIP owner not in cache yet \
-                 (src_known={src_known}, dst_known={dst_known}) — refreshing rather than blackholing"
-            );
-            self.vpn_refresh.notify_one();
-            return true;
-        };
+        // The owner lookup and its fail-open-during-sync rule live in the data
+        // plane (`hop_vpn`), which calls `reach_allowed_members` per packet;
+        // this entry point keeps the same decision for callers holding vIPs.
+        #[cfg(unix)]
+        {
+            let roster = self.vpn.roster();
+            let (Some(src_node), Some(dst_node)) = (roster.member(src_ip), roster.member(dst_ip)) else {
+                tracing::debug!(
+                    "reach ALLOW(sync) {src_ip}->{dst_ip}: vIP owner not in cache yet — refreshing rather than blackholing"
+                );
+                roster.request_refresh();
+                return true;
+            };
+            self.reach_allowed_members(&src_node, &dst_node, port).await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (src_ip, dst_ip, port);
+            true
+        }
+    }
+
+    /// The role half of the reach check, on member node ids (the egress hook
+    /// of the data plane). Each deny path logs why at debug.
+    pub async fn reach_allowed_members(&self, src_node: &str, dst_node: &str, port: Option<u16>) -> bool {
+        let (src_node, dst_node) = (src_node.to_string(), dst_node.to_string());
         // Cedar reach engine (cached); default-deny on any build failure.
         match self.reach_engine().await {
             Some(engine) => {
@@ -2233,11 +2142,11 @@ impl NetDoc {
         // In privsep-worker mode this requests the TUN fd from the root monitor;
         // otherwise it creates the device directly (non-privsep path).
         let tun = std::sync::Arc::new(crate::privsep::acquire_tun(addr).await?);
-        *self.vpn_tun.write().await = Some(tun.clone());
+        self.vpn.attach(tun.clone());
         // Ingress authentication state (security-audit C2): our own vIP (the only
         // legitimate ingress destination) + the peer-IP map (refreshed below and
         // periodically) used to reject spoofed source IPs.
-        *self.vpn_local_ip.write().await = Some(addr);
+        self.vpn.roster().set_local(Some(addr));
         self.register_vpn_endpoint(addr).await?;
         self.refresh_vpn_peer_ips().await;
         {
@@ -2269,10 +2178,9 @@ impl NetDoc {
         // can't amplify into a doc-read storm.
         {
             let me = std::sync::Arc::clone(self);
-            let notify = self.vpn_refresh.clone();
             tokio::spawn(async move {
                 loop {
-                    notify.notified().await;
+                    me.vpn.roster().refreshed().await;
                     me.refresh_vpn_peer_ips().await;
                     // An unauthenticated-ingress signal often means a peer's content
                     // hasn't synced — kick a content-heal so it converges now, not on
@@ -2402,7 +2310,7 @@ impl NetDoc {
         // (the ingress pump reads `my_site`). Unconditional + inert — a node with
         // no advertised route never authorizes any via6 forward.
         if let Ok(Some(site)) = self.get_site_id(host_node_id).await
-            && let Ok(mut s) = self.vpn_siit.write()
+            && let Ok(mut s) = self.vpn.siit().write()
         {
             s.my_site = Some(site);
             tracing::info!("via6: this node's site id = {site}");
@@ -2424,8 +2332,9 @@ impl NetDoc {
             }
         }
 
-        let me = std::sync::Arc::clone(self);
-        tokio::spawn(async move { me.vpn_outbound_loop(tun).await });
+        let hooks: std::sync::Arc<dyn hop_vpn::VpnHooks> =
+            std::sync::Arc::new(NetDocVpnHooks(std::sync::Arc::clone(self)));
+        self.vpn.start(tun, hooks.clone());
 
         // MagicDNS: register this host's name → virtual IP and serve `*.hop`
         // lookups on the virtual interface (split-DNS points `.hop` here).
@@ -2448,7 +2357,7 @@ impl NetDoc {
         // at the same address, so they always agree.
         let dns_bind = crate::vpn::magicdns_bind_addr(addr);
         let dns = std::sync::Arc::clone(self);
-        tokio::spawn(async move { dns.vpn_dns_loop(dns_bind).await });
+        tokio::spawn(async move { dns.vpn_dns_loop(dns_bind, hooks).await });
 
         // Automatic split-DNS: point the OS resolver for the warren domain at
         // this node's MagicDNS server so `<host>.<domain>` resolves with zero
@@ -2590,7 +2499,7 @@ impl NetDoc {
     /// MagicDNS server: answer `A`/`AAAA` queries for `*.hop` on the virtual
     /// interface (`AAAA` covers 4via6 `-via-` names).
     #[cfg(unix)]
-    async fn vpn_dns_loop(&self, addr: std::net::Ipv4Addr) {
+    async fn vpn_dns_loop(&self, addr: std::net::Ipv4Addr, hooks: std::sync::Arc<dyn hop_vpn::VpnHooks>) {
         // Under privsep-drop the worker is unprivileged and cannot bind :53, so
         // route through the monitor (root) which binds and passes back the socket
         // fd; non-privsep binds directly. See privsep::acquire_priv_port.
@@ -2602,540 +2511,7 @@ impl NetDoc {
             }
         };
         let domain = self.network_domain().await;
-        let suffix = format!(".{domain}");
-        tracing::info!("vpn: MagicDNS serving *.{domain} on {addr}:53");
-        let mut buf = [0u8; 512];
-        loop {
-            let (n, peer) = match sock.recv_from(&mut buf).await {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let Some(query) = crate::vpn::dns::parse_query(&buf[..n]) else { continue };
-            let resolved: Option<std::net::IpAddr> = match query.name.strip_suffix(&suffix) {
-                Some(host) => self.resolve_magicdns(host).await,
-                None => None,
-            };
-            let resp = crate::vpn::dns::build_response(&query, resolved);
-            let _ = sock.send_to(&resp, peer).await;
-        }
-    }
-
-    /// Read packets off the TUN device and forward each to the owning peer over
-    /// a `hop/vpn/1` QUIC-datagram connection (re-using/reconnecting as needed).
-    #[cfg(unix)]
-    async fn vpn_outbound_loop(&self, tun: std::sync::Arc<tun::AsyncDevice>) {
-        use crate::netstats::NET_STATS;
-        use std::collections::HashMap;
-        use std::sync::atomic::Ordering::Relaxed;
-        // Cached dials: connection + when we dialed it (for the post-dial grace).
-        let mut conns: HashMap<iroh::PublicKey, (iroh::endpoint::Connection, std::time::Instant)> =
-            HashMap::new();
-        // Recovery thresholds. QUIC datagram sends return Ok even on a dead path,
-        // so close_reason() never trips — a pooled connection is treated as usable
-        // only if we've received a datagram from the peer within STALE_AFTER
-        // (proves the path is live), or, for one we just dialed, within DIAL_GRACE
-        // while the first reply is still in flight. Otherwise we re-dial. Both ends
-        // run this, so a silently-dead path recovers on whichever side is sending.
-        // 12s = ~2.4× the 5s keepalive: a live peer sends a keepalive every 5s so it
-        // never reads stale, but a genuinely-dead path is detected fast — which is
-        // when we re-dial + reset_node, bounding founder-restart recovery under the
-        // 30s SLA. (Was 20s, which pushed reset-driven recovery to ~27-34s.)
-        const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(12);
-        // Cold-reconnect window: a freshly-dialed connection — especially a
-        // relay-only path re-established with no founder online (the no-admin
-        // case) — needs time to validate a path before the first keepalive/reply
-        // arrives. Keep using it until then instead of redialing; redialing
-        // mid-establishment was the reconnect storm that prevented any connection
-        // from ever stabilizing.
-        //
-        // 12s, NOT 30s: a QUIC datagram send returns Ok on a silently-dead path, so
-        // a dial that hands back a connection to a peer's OLD (pre-reboot) address
-        // looks "successful" and gets reused for the WHOLE grace before we redial +
-        // reset_node to re-discover the peer's new address. At 30s that was the
-        // dominant founder-restart tail: recovery only happened on the next redial,
-        // so a first dial that lost the race against the founder's re-registration
-        // cost a fixed ~29s (measured: redials were exactly DIAL_GRACE apart). A
-        // working dial produces its first reply in ~2-3s, so 12s still leaves >4x
-        // margin for a slow relay/holepunch to validate (no mid-establishment
-        // storm), while bounding the tail to ~grace + one redial (~15s). Matches
-        // STALE_AFTER: a connection — fresh OR established — is abandoned if no rx
-        // within 12s. Only successful dials cache here, so this never changes how
-        // often an unreachable peer (failed dial) is retried.
-        const DIAL_GRACE: std::time::Duration = std::time::Duration::from_secs(12);
-        // App-level keepalive: every KEEPALIVE_INTERVAL send a heartbeat datagram
-        // to each peer connection. Keeps the QUIC path validated/warm and the
-        // remote's `last_rx` fresh, so a live-but-idle connection is never
-        // mistaken for silently-dead and redialed (the original rationale for
-        // multipath — a failover lands on an already-warm path). Both ends run
-        // this, so the liveness signal stays bidirectional.
-        const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-        // Egress send backpressure (see the send site below). Wait up to
-        // SEND_TIMEOUT for QUIC datagram send-buffer space before giving up on a
-        // packet, rather than letting the buffer silently drop the OLDEST queued
-        // datagram. Bounds head-of-line blocking on this single serial forwarder
-        // if one peer's path wedges. 100ms absorbs a transient congestion spike
-        // on a fast path while keeping a wedged peer from stalling others long.
-        const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
-        // A send that completes faster than this didn't really wait — it's
-        // scheduling jitter, not send-buffer backpressure. Don't count it.
-        const BACKPRESSURE_MIN: std::time::Duration = std::time::Duration::from_micros(200);
-        // VPN re-dial timeout — short so a dial to a peer whose address is briefly
-        // stale (just after it restarted/roamed, before discovery catches up) fails
-        // fast and retries on the next packet, instead of blocking one 30s dial
-        // (the slow, variable half of founder-restart recovery). Well above a
-        // hole-punch/relay RTT, so a healthy dial still completes first try.
-        const VPN_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
-        // Per-node path reset on peer-loss: closing our stale connection (active-
-        // close, below) doesn't make iroh forget the peer's dead path — while a
-        // path stays selected, iroh won't re-resolve the peer's CURRENT address, so
-        // a peer that restarted on a new port stays unreachable until the stale path
-        // ages out (~60-80s). `endpoint.reset_node()` (fork API) clears that
-        // selection so iroh re-resolves + re-holepunches now. Rate-limited (the
-        // re-dial arm fires per packet during a stall); fire-and-forget.
-        //
-        // The cooldown is PER-PEER, not global, so an unrelated peer's reset can't
-        // block this one's convergence window (a global timer made each peer wait
-        // out any other peer's recent reset).
-        //
-        // 12s: a reset must still get an UNINTERRUPTED convergence window — firing
-        // it every few seconds during a stall re-clears the selection mid-holepunch
-        // → livelock. 12s is comfortably above the 8s VPN_DIAL_TIMEOUT, so each
-        // reset's dial fully completes (or fails) before the next reset is allowed.
-        // It can be this short ONLY because VpnInbound::accept now seeds last_rx:
-        // that stops the redial arm from tearing down a rebooted peer's fresh
-        // INBOUND handshake, which was the real livelock source (an earlier 12s
-        // WITHOUT the seed produced a >120s founder-restart stall — the seed makes
-        // the inbound the fast path and confines this reset to the no-inbound
-        // backup, where there's no peer-side holepunch to thrash). Bounding the
-        // re-reset to 12s (was 30s) is what closes the founder-restart tail: when
-        // the member's first reset fires before the founder has re-registered, the
-        // next reset catches it ~12s later instead of ~30s.
-        const PATH_RESET_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(12);
-        // Per-peer last reset_node time. Bounded by warren size (one entry/peer).
-        let mut path_resets: std::collections::HashMap<iroh::PublicKey, std::time::Instant> =
-            std::collections::HashMap::new();
-        let mut buf = vec![0u8; 65535];
-        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Tier 1 LAN bridging: accepted subnet/exit routes (cidr → gateway
-        // endpoint), local to the forwarder like `conns` (no shared state). Empty
-        // unless HOP_ACCEPT_ROUTES is set. Refreshed every ROUTE_REFRESH; each
-        // accepted CIDR also gets a kernel route → TUN (collision-guarded).
-        const ROUTE_REFRESH: std::time::Duration = std::time::Duration::from_secs(15);
-        let tun_name = {
-            use tun::AbstractDevice;
-            tun.tun_name().unwrap_or_default()
-        };
-        let mut accepted_routes: Vec<(String, iroh::PublicKey, Option<iroh::RelayUrl>)> =
-            self.accepted_route_endpoints().await;
-        // Exit routes (0.0.0.0/0) install a split-default + relay handling; subnet
-        // routes install the CIDR directly (collision-guarded).
-        let install_route = |cidr: &str| {
-            if cidr == "0.0.0.0/0" {
-                let _ = crate::privsep::install_exit_route(&tun_name);
-            } else {
-                let _ = crate::privsep::install_client_route(cidr, &tun_name);
-            }
-        };
-        let uninstall_route = |cidr: &str| {
-            if cidr == "0.0.0.0/0" {
-                crate::privsep::uninstall_exit_route(&tun_name);
-            } else {
-                crate::privsep::uninstall_client_route(cidr, &tun_name);
-            }
-        };
-        for (cidr, _, _) in &accepted_routes {
-            install_route(cidr);
-        }
-        let mut route_refresh = tokio::time::interval(ROUTE_REFRESH);
-        route_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            let n = tokio::select! {
-                _ = keepalive.tick() => {
-                    let hb = bytes::Bytes::from_static(crate::vpn::VPN_KEEPALIVE);
-                    // Warm every live connection; reap closed ones in the same
-                    // pass so dead entries don't linger in the caches until the
-                    // next send error.
-                    conns.retain(|_, (conn, _)| {
-                        if conn.close_reason().is_none() {
-                            let _ = conn.send_datagram(hb.clone());
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    self.vpn_conns.write().await.retain(|_, conn| {
-                        if conn.close_reason().is_none() {
-                            let _ = conn.send_datagram(hb.clone());
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    continue;
-                }
-                _ = route_refresh.tick() => {
-                    let fresh = self.accepted_route_endpoints().await;
-                    // Install newly-accepted CIDRs, withdraw routes no longer
-                    // advertised. Both idempotent + collision-guarded.
-                    for (cidr, _, _) in &fresh {
-                        if !accepted_routes.iter().any(|(c, _, _)| c == cidr) {
-                            install_route(cidr);
-                        }
-                    }
-                    for (cidr, _, _) in &accepted_routes {
-                        if !fresh.iter().any(|(c, _, _)| c == cidr) {
-                            uninstall_route(cidr);
-                        }
-                    }
-                    accepted_routes = fresh;
-                    continue;
-                }
-                r = tun.recv(&mut buf) => match r {
-                    Ok(n) => n,
-                    Err(e) => {
-                        tracing::warn!("vpn: TUN read error, stopping forwarder: {e}");
-                        break;
-                    }
-                },
-            };
-            let pkt = &buf[..n];
-            // Start the per-packet handling timer the instant we have a packet;
-            // recorded only on the path that actually forwards it (drops below
-            // bump their own counters instead).
-            let t0 = std::time::Instant::now();
-            NET_STATS.eg_tun_pkts.fetch_add(1, Relaxed);
-            NET_STATS.eg_tun_bytes.fetch_add(n as u64, Relaxed);
-            let version = pkt.first().map(|b| b >> 4).unwrap_or(0);
-            // Resolve the destination peer + the (possibly translated) payload.
-            // 4via6 (Tier 3a) adds two arms: an IPv6 packet to a via6 destination
-            // (client egress → tunnel as-is to the owning gateway), and an IPv4
-            // reply routed to a SIIT pool address (gateway reverse-translate v4→v6
-            // back to the originating client). Everything else is the v4 path.
-            let (pubkey, relay, out_pkt): (
-                iroh::PublicKey,
-                Option<iroh::RelayUrl>,
-                std::borrow::Cow<[u8]>,
-            ) = if version == 6 {
-                let Some(dst_v6) = crate::vpn::parse_dest_ipv6(pkt) else { continue };
-                let Some((site, _)) = crate::vpn::via6_decode(dst_v6) else { continue };
-                match self.resolve_site_endpoint(site).await {
-                    Some((pk, r)) => (pk, r, std::borrow::Cow::Borrowed(pkt)),
-                    None => {
-                        NET_STATS.eg_drop_noroute.fetch_add(1, Relaxed);
-                        tracing::debug!("via6 egress: site {site} UNRESOLVED — packet dropped");
-                        continue;
-                    }
-                }
-            } else if let Some(dst) = crate::vpn::parse_dest_ipv4(pkt)
-                && crate::vpn::is_siit_pool_addr(dst)
-            {
-                // Gateway reply path: a LAN device's reply, reverse-masqueraded by
-                // the kernel to the SIIT pool address we used as its source, is
-                // routed back to our TUN. Reverse-translate it to the via6 form and
-                // tunnel it to the originating client.
-                let client_v6 = match self.vpn_siit.read().ok().and_then(|s| s.client_for_pool(dst)) {
-                    Some(c) => c,
-                    None => continue, // no mapping — stale/unknown pool address
-                };
-                let my_site = self.vpn_siit.read().ok().and_then(|s| s.my_site);
-                let Some(my_site) = my_site else { continue };
-                let Some(real_src) = crate::vpn::parse_src_ipv4(pkt) else { continue };
-                let new_src = crate::vpn::via6_encode(my_site, real_src);
-                let Some(v6pkt) = crate::vpn::siit::translate_v4_to_v6(pkt, new_src, client_v6) else {
-                    continue;
-                };
-                // The client is identified by the vIP embedded in its client_v6.
-                let client_vip = std::net::Ipv4Addr::new(
-                    client_v6.octets()[12], client_v6.octets()[13], client_v6.octets()[14], client_v6.octets()[15],
-                );
-                match self.lookup_vpn_endpoint(client_vip).await {
-                    Ok(Some((pk, r))) => (pk, r, std::borrow::Cow::Owned(v6pkt)),
-                    _ => {
-                        NET_STATS.eg_drop_noroute.fetch_add(1, Relaxed);
-                        tracing::debug!("via6 reply: client {client_vip} UNRESOLVED — dropped");
-                        continue;
-                    }
-                }
-            } else if let Some(dst) = crate::vpn::parse_dest_ipv4(pkt).filter(|d| crate::vpn::is_virtual_addr(*d)) {
-                // dst is a warren member. Enforce the member-to-member reach ACL
-                // (Step 5; default-deny) only when the SOURCE is also a member
-                // vIP. A non-virtual source is return traffic from a LAN subnet we
-                // gateway for — the destination member already had reach to that
-                // route, and conntrack on the gateway gates it to established
-                // flows — so it bypasses the member ACL (which keys on vIP→role
-                // and would otherwise drop the reply for an unknown source).
-                match crate::vpn::parse_src_ipv4(pkt) {
-                    None => continue, // malformed — drop
-                    Some(src) if crate::vpn::is_virtual_addr(src) => {
-                        if !self
-                            .vpn_reach_allowed(src, dst, crate::vpn::parse_dest_port(pkt))
-                            .await
-                        {
-                            // Observability: the reach ACL silently dropping
-                            // packets is the hard-to-debug case (a missing/empty
-                            // role → reach nothing). Say so (debug; per-packet).
-                            NET_STATS.eg_drop_reach.fetch_add(1, Relaxed);
-                            tracing::debug!(
-                                "vpn egress: reach DENIED {src} -> {dst} (role policy) — dropped"
-                            );
-                            continue;
-                        }
-                    }
-                    Some(_) => {} // LAN-sourced reply for a gatewayed route
-                }
-                match self.lookup_vpn_endpoint(dst).await {
-                    Ok(Some((pk, r))) => (pk, r, std::borrow::Cow::Borrowed(pkt)),
-                    _ => {
-                        NET_STATS.eg_drop_noroute.fetch_add(1, Relaxed);
-                        tracing::debug!(
-                            "vpn egress: {dst} UNRESOLVED (no endpoint) — packet dropped"
-                        );
-                        continue;
-                    }
-                }
-            } else if let Some(dst) = crate::vpn::parse_dest_ipv4(pkt) {
-                // Tier 1 LAN bridging + HA: gather every accepted gateway whose
-                // route covers `dst` at the LONGEST prefix (a /32 device beats a
-                // /24 beats the 0.0.0.0/0 exit). When several advertise the SAME
-                // longest-prefix route (HA subnet routers), prefer a gateway we've
-                // heard from recently and fail over to a backup when the primary
-                // goes silent. Acceptance already gated reach; the gateway
-                // re-authorizes on ingress. No covering route → drop.
-                let mut best_len: Option<u8> = None;
-                let mut candidates: Vec<(iroh::PublicKey, Option<iroh::RelayUrl>)> = Vec::new();
-                for (cidr, pk, relay) in &accepted_routes {
-                    if let Some((_, len)) = crate::vpn::parse_cidr_v4(cidr)
-                        && crate::vpn::cidr_contains_v4(cidr, dst)
-                    {
-                        match best_len {
-                            Some(bl) if len < bl => {}
-                            Some(bl) if len == bl => candidates.push((*pk, relay.clone())),
-                            _ => {
-                                best_len = Some(len);
-                                candidates = vec![(*pk, relay.clone())];
-                            }
-                        }
-                    }
-                }
-                if candidates.is_empty() {
-                    NET_STATS.eg_drop_noroute.fetch_add(1, Relaxed);
-                    continue;
-                }
-                // Failover: pick a live gateway (fresh inbound datagram) if any;
-                // else the first (cold start — the send path below dials it).
-                let chosen = {
-                    let last_rx = self.vpn_last_rx.read().await;
-                    let idx = crate::vpn::select_live(&candidates, |(pk, _)| {
-                        last_rx
-                            .get(&pk.to_string())
-                            .map(|t| t.elapsed() < STALE_AFTER)
-                            .unwrap_or(false)
-                    });
-                    candidates[idx].clone()
-                };
-                if candidates.len() > 1 {
-                    tracing::debug!(
-                        "vpn egress: {dst} routed via gateway {} ({} HA candidates)",
-                        chosen.0.fmt_short(),
-                        candidates.len()
-                    );
-                }
-                (chosen.0, chosen.1, std::borrow::Cow::Borrowed(pkt))
-            } else {
-                continue; // unparseable / non-IP packet
-            };
-            // Have we received a datagram from this peer recently? That's the only
-            // trustworthy liveness signal on the datagram data plane.
-            let rx_fresh = self
-                .vpn_last_rx
-                .read()
-                .await
-                .get(&pubkey.to_string())
-                .map(|t| t.elapsed() < STALE_AFTER)
-                .unwrap_or(false);
-
-            // Prefer the peer's live INBOUND connection when we've heard from it
-            // recently (a rebooted peer redials and that fresh conn replaces the
-            // old one). Else reuse our dial cache if it's fresh / within grace.
-            // Else dial. The rx_fresh gate is what lets a silently-dead connection
-            // be abandoned instead of black-holing every packet onto it forever.
-            let inbound = self.vpn_conns.read().await.get(&pubkey.to_string()).cloned();
-            let conn = match inbound {
-                Some(c) if c.close_reason().is_none() && rx_fresh => {
-                    // One connection per peer: the peer's inbound connection is
-                    // live, so converge on it and drop our now-redundant outbound
-                    // dial — otherwise two competing connections (26 paths) to one
-                    // peer keep flip-flopping. Only the LOWER-node-id side closes,
-                    // so exactly one of the pair drops its dial (no simultaneous-
-                    // close race that would leave the peer with none).
-                    if self.endpoint.id().as_bytes() < pubkey.as_bytes()
-                        && let Some((old, _)) = conns.remove(&pubkey)
-                    {
-                        old.close(0u32.into(), b"superseded by peer inbound connection");
-                    }
-                    c
-                }
-                _ => match conns.get(&pubkey) {
-                    Some((c, dialed))
-                        if c.close_reason().is_none()
-                            && (rx_fresh || dialed.elapsed() < DIAL_GRACE) =>
-                    {
-                        c.clone()
-                    }
-                    _ => {
-                        // Re-dialing because the cached/inbound paths are stale
-                        // (no datagram within STALE_AFTER) or past DIAL_GRACE.
-                        // Explicitly CLOSE + drop the dead connections first, so the
-                        // dial below is a genuinely FRESH connection. QUIC datagram
-                        // sends return Ok on a silently-dead path (close_reason never
-                        // trips), so without this the dial can hand back the dead
-                        // pooled connection and the peer stays unreachable until the
-                        // ~60s idle timeout — the intermittent multi-minute stall on
-                        // founder restart / network flap (esp. relay-routed cross-
-                        // site, where there's no mDNS shortcut).
-                        if let Some((old, _)) = conns.remove(&pubkey) {
-                            old.close(0u32.into(), b"stale path, redialing fresh");
-                        }
-                        if let Some(old) =
-                            self.vpn_conns.write().await.remove(&pubkey.to_string())
-                        {
-                            old.close(0u32.into(), b"stale path, redialing fresh");
-                        }
-                        // Make iroh forget this peer's stale (dead) path so the dial
-                        // below re-resolves its CURRENT address instead of pinning
-                        // the port it left behind when it restarted. Rate-limited
-                        // PER-PEER; fire-and-forget (see PATH_RESET_COOLDOWN).
-                        let due = path_resets
-                            .get(&pubkey)
-                            .map(|t| t.elapsed() >= PATH_RESET_COOLDOWN)
-                            .unwrap_or(true);
-                        if due {
-                            path_resets.insert(pubkey, std::time::Instant::now());
-                            let ep = self.endpoint.clone();
-                            tokio::spawn(async move { ep.reset_node(pubkey).await });
-                        }
-                        let dialed = if crate::health::fault_vpn_wedged() {
-                            Err(anyhow::anyhow!("injected fault: VPN endpoint wedged (HOP_FAULT_VPN_WEDGE_FILE)"))
-                        } else {
-                            crate::net::connect_to_host_with_alpn_timeout(
-                                &self.endpoint,
-                                pubkey,
-                                relay.as_ref(),
-                                crate::vpn::VPN_ALPN,
-                                VPN_DIAL_TIMEOUT,
-                            )
-                            .await
-                        };
-                        match dialed
-                        {
-                            Ok((c, _)) => {
-                                // Pump return datagrams on this dialed conn too:
-                                // the remote replies over the SAME connection we
-                                // dialed (QUIC datagrams are bidirectional), and
-                                // without a reader those replies are discarded.
-                                {
-                                    let (conn2, tun2, ips2, lip2, rfr2, rx2, gw2, siit2) = (
-                                        c.clone(),
-                                        self.vpn_tun.clone(),
-                                        self.vpn_peer_ips.clone(),
-                                        self.vpn_local_ip.clone(),
-                                        self.vpn_refresh.clone(),
-                                        self.vpn_last_rx.clone(),
-                                        self.vpn_gateway_cidrs.clone(),
-                                        self.vpn_siit.clone(),
-                                    );
-                                    tokio::spawn(async move {
-                                        crate::vpn::pump_vpn_datagrams(&conn2, &tun2, &ips2, &lip2, &rfr2, &rx2, &gw2, &siit2).await;
-                                    });
-                                }
-                                conns.insert(pubkey, (c.clone(), std::time::Instant::now()));
-                                crate::health::note_vpn_dial_ok(&pubkey.fmt_short().to_string());
-                                c
-                            }
-                            Err(e) => {
-                                NET_STATS.eg_drop_noroute.fetch_add(1, Relaxed);
-                                // WARN (rate-limited) via the health registry: a
-                                // dial that never succeeds once looked exactly like
-                                // an idle peer for weeks (2026-10-12).
-                                crate::health::note_vpn_dial_failed(
-                                    &pubkey.fmt_short().to_string(),
-                                    &format!("{e:#}"),
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                },
-            };
-            // Backpressure instead of oldest-drop. `send_datagram_wait` awaits
-            // QUIC datagram send-buffer space; the plain `send_datagram` instead
-            // silently drops the OLDEST queued datagram when the buffer is full,
-            // which for a tunneled TCP flow (VNC) manufactures a sequence gap →
-            // dup-ACK → fast-retransmit → cwnd collapse → the stall. Waiting lets
-            // the buffer drain and backpressures the TUN reader, so the tunneled
-            // TCP paces itself. A SEND_TIMEOUT cap bounds head-of-line blocking on
-            // this single serial forwarder if one peer's path wedges: that packet
-            // is dropped (a truly-dead path is caught by the rx-staleness gate +
-            // keepalive) rather than stalling every other peer behind it.
-            if crate::health::fault_vpn_wedged() {
-                continue; // test-only fault: this node's VPN data plane is dead
-            }
-            let payload = bytes::Bytes::copy_from_slice(&out_pkt);
-            let send_started = std::time::Instant::now();
-            match tokio::time::timeout(SEND_TIMEOUT, conn.send_datagram_wait(payload)).await {
-                Ok(Ok(())) => {
-                    NET_STATS.eg_sent_ok.fetch_add(1, Relaxed);
-                    // If the send had to wait for buffer space, the send buffer is
-                    // backing up — record it and how long (the "queue full"
-                    // signal). A sub-jitter wait is just the scheduler.
-                    let waited = send_started.elapsed();
-                    if waited >= BACKPRESSURE_MIN {
-                        NET_STATS.eg_backpressure_waits.fetch_add(1, Relaxed);
-                        NET_STATS
-                            .eg_backpressure_nanos
-                            .fetch_add(waited.as_nanos() as u64, Relaxed);
-                    }
-                    NET_STATS.record_egress_latency(t0.elapsed());
-                }
-                // Only abandon the connection if it's genuinely CLOSED. A
-                // transient send failure — no validated path yet on a
-                // freshly-dialed multipath connection, or an over-MTU packet —
-                // must NOT tear it down: doing so dropped the connection on the
-                // first packet and the next packet redialed, a tight storm that
-                // never let any connection finish establishing (the no-admin
-                // reconnect failure). A live connection recovers on its own; a
-                // truly-dead one is caught by the rx-staleness gate + keepalive.
-                Ok(Err(e)) if conn.close_reason().is_some() => {
-                    NET_STATS.eg_drop_send_closed.fetch_add(1, Relaxed);
-                    tracing::debug!("vpn: connection to {pubkey} closed ({e}); dropping from cache");
-                    conns.remove(&pubkey);
-                    let mut shared = self.vpn_conns.write().await;
-                    if shared.get(&pubkey.to_string()).map(|c| c.stable_id()) == Some(conn.stable_id()) {
-                        shared.remove(&pubkey.to_string());
-                    }
-                }
-                Ok(Err(e)) => {
-                    NET_STATS.eg_send_transient.fetch_add(1, Relaxed);
-                    tracing::trace!("vpn: transient send failure to {pubkey} ({e}); keeping connection");
-                }
-                Err(_timeout) => {
-                    // The send buffer stayed full for SEND_TIMEOUT: the path can't
-                    // drain. Drop this packet to free the serial forwarder; keep
-                    // the connection (a congestion spike recovers; a dead path is
-                    // caught by the rx-staleness gate + keepalive). Counts as both
-                    // a backpressure wait (it did block) and a drop.
-                    NET_STATS.eg_backpressure_waits.fetch_add(1, Relaxed);
-                    NET_STATS
-                        .eg_backpressure_nanos
-                        .fetch_add(SEND_TIMEOUT.as_nanos() as u64, Relaxed);
-                    NET_STATS.eg_drop_send_timeout.fetch_add(1, Relaxed);
-                    tracing::trace!(
-                        "vpn: send to {pubkey} blocked past {SEND_TIMEOUT:?} (buffer full); packet dropped"
-                    );
-                }
-            }
-        }
+        self.vpn.serve_dns(sock, &domain, hooks).await;
     }
 
     async fn lookup_ip_owner(&self, key: &str) -> Result<Option<String>> {
@@ -3583,8 +2959,7 @@ impl NetDoc {
     /// stores a monotonic `Instant`, so we project it back from `now`.
     pub async fn vpn_last_rx_epoch(&self, endpoint_value: &str, now: u64) -> Option<u64> {
         let id = endpoint_value.split_whitespace().next()?;
-        let map = self.vpn_last_rx.read().await;
-        let inst = map.get(id)?;
+        let inst = self.vpn.last_rx(&id.parse::<iroh::PublicKey>().ok()?)?;
         Some(now.saturating_sub(inst.elapsed().as_secs()))
     }
 
@@ -3612,11 +2987,7 @@ impl NetDoc {
             // Data actually delivered, not `vpn_last_rx` (which an inbound
             // accept seeds): a peer redialing us while nothing gets through
             // must still be probed.
-            let fresh = crate::vpn::LAST_DATAGRAM
-                .read()
-                .ok()
-                .and_then(|m| m.get(&vpn_pk.to_string()).copied())
-                .is_some_and(|t| t.elapsed() < FRESH);
+            let fresh = self.vpn.last_datagram(&vpn_pk).is_some_and(|t| t.elapsed() < FRESH);
             if fresh {
                 crate::health::note_vpn_probe(
                     &short,
@@ -3628,26 +2999,18 @@ impl NetDoc {
         }
         let mut probes = tokio::task::JoinSet::new();
         for (short, host_pk, vpn_pk, relay) in targets {
-            let netdoc_ep = self.endpoint.clone();
+            let dp = self.vpn.clone();
             let host_ep = host_endpoint.clone();
             probes.spawn(async move {
                 let host = crate::net::connect_to_host_with_alpn_timeout(
                     &host_ep, host_pk, relay.as_ref(), crate::proto::ALPN_PROBE, DIAL,
                 );
-                let vpn = async {
-                    if crate::health::fault_vpn_wedged() {
-                        anyhow::bail!("injected fault: VPN endpoint wedged (HOP_FAULT_VPN_WEDGE_FILE)");
-                    }
-                    crate::net::connect_to_host_with_alpn_timeout(
-                        &netdoc_ep, vpn_pk, relay.as_ref(), crate::vpn::VPN_ALPN, DIAL,
-                    )
-                    .await
-                };
+                let route = hop_vpn::Route { endpoint: vpn_pk, relay: relay.clone() };
+                let vpn = dp.probe(&route, DIAL);
                 let (host, vpn) = tokio::join!(host, vpn);
                 let host_ok = host.map(|(c, _)| c.close(0u32.into(), b"probe")).is_ok();
                 let vpn_ok = match vpn {
-                    Ok((c, _)) => {
-                        c.close(0u32.into(), b"probe");
+                    Ok(()) => {
                         crate::health::note_vpn_dial_ok(&vpn_pk.fmt_short().to_string());
                         true
                     }
@@ -3854,7 +3217,7 @@ impl NetDoc {
     /// rate-limited and a no-op once the content is present.
     async fn list_prefix<T: for<'de> Deserialize<'de>>(&self, prefix: &str) -> Result<Vec<T>> {
         let validator = |key: &[u8], author: AuthorId| self.validate_entry(key, author);
-        hop_doc::list_prefix(&self.doc, &self.fs_store, prefix, &validator, || self.vpn_refresh.notify_one()).await
+        hop_doc::list_prefix(&self.doc, &self.fs_store, prefix, &validator, || self.vpn.roster().request_refresh()).await
     }
 
     /// Validate a replicated entry's author (security-audit C1). Returns whether
@@ -3966,6 +3329,80 @@ fn parse_vpn_endpoint_value(bytes: &[u8]) -> Option<(iroh::PublicKey, Option<iro
     Some((pubkey, relay))
 }
 
+
+/// hop's answers to the data plane's questions, from the warren document.
+#[cfg(unix)]
+struct NetDocVpnHooks(std::sync::Arc<NetDoc>);
+
+#[cfg(unix)]
+fn to_route(ep: (iroh::PublicKey, Option<iroh::RelayUrl>)) -> hop_vpn::Route {
+    hop_vpn::Route { endpoint: ep.0, relay: ep.1 }
+}
+
+#[cfg(unix)]
+impl hop_vpn::VpnHooks for NetDocVpnHooks {
+    fn reach_allowed<'a>(
+        &'a self,
+        src_member: &'a str,
+        dst_member: &'a str,
+        port: Option<u16>,
+    ) -> hop_vpn::device::BoxFuture<'a, bool> {
+        Box::pin(self.0.reach_allowed_members(src_member, dst_member, port))
+    }
+
+    fn resolve_miss(&self, addr: std::net::Ipv4Addr) -> hop_vpn::device::BoxFuture<'_, Option<hop_vpn::Route>> {
+        Box::pin(async move {
+            let owner = self.0.vip_owner(addr).await;
+            self.0.resolve_endpoint_for(addr, owner).await.map(to_route)
+        })
+    }
+
+    fn resolve_site(&self, site: u32) -> hop_vpn::device::BoxFuture<'_, Option<hop_vpn::Route>> {
+        Box::pin(async move { self.0.resolve_site_endpoint(site).await.map(to_route) })
+    }
+
+    fn accepted_routes(&self) -> hop_vpn::device::BoxFuture<'_, Vec<(String, hop_vpn::Route)>> {
+        Box::pin(async move {
+            self.0
+                .accepted_route_endpoints()
+                .await
+                .into_iter()
+                .map(|(cidr, pk, relay)| (cidr, to_route((pk, relay))))
+                .collect()
+        })
+    }
+
+    // Exit routes (0.0.0.0/0) install a split default plus relay pins; subnet
+    // routes install the CIDR directly (collision-guarded).
+    fn install_route(&self, cidr: &str, dev: &str) {
+        if cidr == "0.0.0.0/0" {
+            let _ = crate::privsep::install_exit_route(dev);
+        } else {
+            let _ = crate::privsep::install_client_route(cidr, dev);
+        }
+    }
+
+    fn uninstall_route(&self, cidr: &str, dev: &str) {
+        if cidr == "0.0.0.0/0" {
+            crate::privsep::uninstall_exit_route(dev);
+        } else {
+            crate::privsep::uninstall_client_route(cidr, dev);
+        }
+    }
+
+    fn dial_ok(&self, peer: &iroh::PublicKey) {
+        crate::health::note_vpn_dial_ok(&peer.fmt_short().to_string());
+    }
+
+    fn dial_failed(&self, peer: &iroh::PublicKey, error: &str) {
+        crate::health::note_vpn_dial_failed(&peer.fmt_short().to_string(), error);
+    }
+
+    fn resolve_name<'a>(&'a self, host: &'a str) -> hop_vpn::device::BoxFuture<'a, Option<std::net::IpAddr>> {
+        Box::pin(self.0.resolve_magicdns(host))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4065,6 +3502,18 @@ mod tests {
         assert_eq!(parse_author_hex(&hex), Some(a));
         assert_eq!(parse_author_hex("not-hex"), None);
         assert_eq!(parse_author_hex("00"), None); // wrong length
+    }
+
+    /// A parseable endpoint id string (the roster keys by endpoint id).
+    fn ep_str(n: u8) -> String {
+        iroh::SecretKey::from_bytes(&[n; 32]).public().to_string()
+    }
+
+    impl NetDoc {
+        /// The ingress table as `endpoint id string → vIP` (tests).
+        fn peer_ips_snapshot(&self) -> std::collections::HashMap<String, std::net::Ipv4Addr> {
+            self.vpn.roster().peers().into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+        }
     }
 
     async fn test_endpoint() -> Endpoint {
@@ -4668,17 +4117,16 @@ mod tests {
         let mut ready = false;
         for _ in 0..150 {
             a.refresh_vpn_peer_ips().await;
-            let map = a.vpn_peer_ips.read().await;
+            let map = a.peer_ips_snapshot();
             if map.contains_key(&v_ep) && map.contains_key(&m_ep) {
                 ready = true;
                 break;
             }
-            drop(map);
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         assert!(ready, "V+M self-doc endpoints did not replicate to A within 30s (setup)");
 
-        let map = a.vpn_peer_ips.read().await.clone();
+        let map = a.peer_ips_snapshot();
         // V's vIP is served by V's endpoint; M's endpoint serves only its OWN vIP.
         assert_eq!(map.get(&v_ep), Some(&v_vip), "V's endpoint serves V's vIP");
         assert_eq!(map.get(&m_ep), Some(&m_vip), "M's endpoint serves only its own vIP, not V's");
@@ -5057,22 +4505,23 @@ mod tests {
             p.vpn_endpoint = Some(ep.to_string());
             p
         };
+        let (gone_ep, stay_ep) = (ep_str(41), ep_str(42));
         let gone_ip = net.claim_virtual_ip("gone").await.unwrap();
-        net.put_peer(&mk("gone", gone_ip, "endpoint-gone")).await.unwrap();
+        net.put_peer(&mk("gone", gone_ip, &gone_ep)).await.unwrap();
         net.refresh_vpn_peer_ips().await;
-        assert_eq!(net.vpn_peer_ips.read().await.get("endpoint-gone"), Some(&gone_ip));
+        assert_eq!(net.peer_ips_snapshot().get(&gone_ep).copied(), Some(gone_ip));
 
         // The only other member is removed: nothing may keep it routable.
         net.revoke("gone", "admin removal", "2026-01-02T00:00:00Z").await.unwrap();
         net.refresh_vpn_peer_ips().await;
-        assert_eq!(net.vpn_peer_ips.read().await.get("endpoint-gone"), None);
+        assert_eq!(net.peer_ips_snapshot().get(&gone_ep).copied(), None);
 
         // With another member present, the survivor keeps its route.
         let stay_ip = net.claim_virtual_ip("stay").await.unwrap();
-        net.put_peer(&mk("stay", stay_ip, "endpoint-stay")).await.unwrap();
+        net.put_peer(&mk("stay", stay_ip, &stay_ep)).await.unwrap();
         net.refresh_vpn_peer_ips().await;
-        let map = net.vpn_peer_ips.read().await.clone();
-        assert_eq!(map.get("endpoint-stay"), Some(&stay_ip));
+        let map = net.peer_ips_snapshot();
+        assert_eq!(map.get(&stay_ep), Some(&stay_ip));
         assert_eq!(map.get("endpoint-gone"), None);
     }
 
@@ -5087,14 +4536,15 @@ mod tests {
 
         // Seed a known-good ingress route, as a prior successful refresh would have.
         let addr: std::net::Ipv4Addr = "100.64.3.3".parse().unwrap();
-        a.vpn_peer_ips.write().await.insert("deadbeef".to_string(), addr);
+        let seeded = iroh::SecretKey::from_bytes(&[43; 32]).public();
+        a.vpn.roster().set_peers([(seeded, addr)].into_iter().collect());
 
         // The doc has no peer/ip/vpn entries → this refresh computes an empty map.
         a.refresh_vpn_peer_ips().await;
 
         assert_eq!(
-            a.vpn_peer_ips.read().await.get("deadbeef"),
-            Some(&addr),
+            a.vpn.roster().peer_addr(&seeded),
+            Some(addr),
             "an empty refresh must keep the last-known-good route, not wipe it"
         );
     }
@@ -5215,7 +4665,7 @@ mod tests {
         let mut found = false;
         for _ in 0..150 {
             a.refresh_vpn_peer_ips().await;
-            if a.vpn_peer_ips.read().await.get(&bep.to_string()) == Some(&addr) {
+            if a.vpn.roster().peer_addr(&bep) == Some(addr) {
                 found = true;
                 break;
             }
