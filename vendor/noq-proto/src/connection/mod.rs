@@ -700,6 +700,13 @@ impl Connection {
         trace!(%path_id, "abandoning path");
         self.abandoned_paths.insert(path_id);
 
+        // Nothing more will be sent on this path, and an unvalidated path may never
+        // be acknowledged or reach its loss timer (anti-amplification blocks the PTO),
+        // so data sent on it would be stranded until the peer abandons the path too,
+        // which it never does for a path it never saw. Resend it on the remaining
+        // paths now; a duplicate is harmless.
+        self.lose_path_packets(path_id, now);
+
         for timer in timer::PathTimer::VALUES {
             // match for completeness
             let keep_timer = match timer {
@@ -3099,6 +3106,26 @@ impl Connection {
     /// Drops the path state, declaring any remaining in-flight packets as lost
     fn discard_path(&mut self, path_id: PathId, now: Instant) {
         trace!(%path_id, "dropping path state");
+        self.lose_path_packets(path_id, now);
+        // Before removing the path, we fetch the final path stats via `Self::path_stats`.
+        // This updates some values for the last time.
+        let path_stats = self.path_stats(path_id).unwrap_or_default();
+        self.path_stats.remove(&path_id);
+        self.paths.remove(&path_id);
+        self.spaces[SpaceId::Data].number_spaces.remove(&path_id);
+
+        self.events.push_back(
+            PathEvent::Discarded {
+                id: path_id,
+                path_stats,
+            }
+            .into(),
+        );
+    }
+
+    /// Declares every unacknowledged packet on `path_id` lost, so its frames are
+    /// retransmitted on the remaining paths.
+    fn lose_path_packets(&mut self, path_id: PathId, now: Instant) {
         let path = self.path_data(path_id);
         let in_flight_mtu_probe = path.mtud.in_flight_mtu_probe();
 
@@ -3132,20 +3159,6 @@ impl Connection {
                 size_of_lost_packets,
             );
         }
-        // Before removing the path, we fetch the final path stats via `Self::path_stats`.
-        // This updates some values for the last time.
-        let path_stats = self.path_stats(path_id).unwrap_or_default();
-        self.path_stats.remove(&path_id);
-        self.paths.remove(&path_id);
-        self.spaces[SpaceId::Data].number_spaces.remove(&path_id);
-
-        self.events.push_back(
-            PathEvent::Discarded {
-                id: path_id,
-                path_stats,
-            }
-            .into(),
-        );
     }
 
     fn handle_lost_packets(
