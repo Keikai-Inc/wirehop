@@ -1994,6 +1994,48 @@ fn congested_tail_loss() {
     pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
 }
 
+// A PTO overdue by more than its capped backoff must not make `handle_timeout`
+// loop forever. Each PTO re-arms the timer from the last ack-eliciting send,
+// and `handle_timeout` drains every timer due by `now`: once the backoff hits
+// MAX_BACKOFF_EXPONENT the re-armed PTO stays in the past, and the loop spun
+// with the connection lock held, freezing a Slade node for minutes (Slade
+// issue #46).
+#[test]
+fn overdue_pto_does_not_spin() {
+    let _guard = subscribe();
+    let transport = || TransportConfig {
+        max_idle_timeout: None,
+        ..TransportConfig::default()
+    };
+    let server = ServerConfig {
+        transport: Arc::new(transport()),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let client_cfg = ClientConfig {
+        transport: Arc::new(transport()),
+        ..client_config()
+    };
+    let (client_ch, _) = pair.connect_with(client_cfg);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[42; 64]).unwrap();
+    pair.drive_client();
+    pair.server.inbound.clear(); // lost: in flight and never acknowledged
+
+    // Far beyond the capped backoff (2^16 PTOs of about a second here).
+    let now = pair.time + Duration::from_secs(30 * 24 * 3600);
+    let mut conn = pair.client.connections.remove(&client_ch).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        conn.handle_timeout(now);
+        let _ = done_tx.send(conn.poll_timeout());
+    });
+    let next = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("handle_timeout did not return");
+    assert!(next.is_some_and(|t| t > now), "the PTO is re-armed in the future: {next:?}");
+}
+
 // Send a tail-loss probe when GSO segment_size is less than INITIAL_MTU
 #[test]
 fn tail_loss_small_segment_size() {

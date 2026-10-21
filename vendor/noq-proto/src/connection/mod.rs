@@ -3406,7 +3406,15 @@ impl Connection {
 
         // Determine which PN space to arm PTO for.
         // Calculate PTO duration
-        if let Some((timeout, _)) = self.pto_time_and_space(now, path_id) {
+        if let Some((mut timeout, space)) = self.pto_time_and_space(now, path_id) {
+            // The PTO counts from the last ack-eliciting packet. When none could be sent
+            // since (a dead path holding packets in flight), it is already past, and
+            // `handle_timeout`, which drains every timer due by `now`, would fire it again
+            // at once: forever, once the backoff is capped (Slade #46). Count from now.
+            if timeout <= now {
+                let backoff = 2u32.pow(self.path_data(path_id).pto_count.min(MAX_BACKOFF_EXPONENT));
+                timeout = now + self.pto(space.kind(), path_id) * backoff;
+            }
             self.timers.set(
                 Timer::PerPath(path_id, PathTimer::LossDetection),
                 timeout,
