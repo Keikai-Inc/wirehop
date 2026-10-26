@@ -136,6 +136,24 @@ pub fn validate_bind_dns(addr: Ipv4Addr, port: u16, allowed: Range) -> Result<()
     Ok(())
 }
 
+/// [`validate_bind_dns`], or a bind on loopback at one of `loopback_ports`:
+/// a product's own MagicDNS port, so two VPNs on one machine (hop and one
+/// built on hop-privhelper) never fight over `127.0.0.1:53`. The user could
+/// bind such a port on loopback without the helper when it is unprivileged;
+/// the helper binds it so the port can be a privileged one that nothing
+/// running as the user can take first.
+pub fn validate_bind_dns_on(
+    addr: Ipv4Addr,
+    port: u16,
+    allowed: Range,
+    loopback_ports: &[u16],
+) -> Result<()> {
+    if addr == Ipv4Addr::LOCALHOST && loopback_ports.contains(&port) {
+        return Ok(());
+    }
+    validate_bind_dns(addr, port, allowed)
+}
+
 /// Create and bring up a TUN at `addr` for `block` (netmask = the block), and
 /// make sure the block routes to it. Needs root. The caller keeps the device
 /// alive; the interface goes away when the last fd to it closes.
@@ -206,8 +224,13 @@ pub fn ensure_route(_block: Range, _iface: &str) -> Result<()> {
 
 /// Bind a UDP socket on `addr:53` for MagicDNS. Needs root (port < 1024).
 pub fn bind_dns(addr: Ipv4Addr) -> Result<OwnedFd> {
-    let sock = std::net::UdpSocket::bind((addr, DNS_PORT))
-        .with_context(|| format!("binding {addr}:{DNS_PORT}"))?;
+    bind_dns_on(addr, DNS_PORT)
+}
+
+/// Bind a UDP socket on `addr:port` ([`Request::BindDnsOn`]).
+pub fn bind_dns_on(addr: Ipv4Addr, port: u16) -> Result<OwnedFd> {
+    let sock = std::net::UdpSocket::bind((addr, port))
+        .with_context(|| format!("binding {addr}:{port}"))?;
     Ok(OwnedFd::from(sock))
 }
 
@@ -237,6 +260,12 @@ pub enum Request {
         tun: [u8; 4],
         routes: Vec<([u8; 4], u8)>,
     },
+    /// Bind UDP `addr:port` and return the socket's fd: a product's own
+    /// MagicDNS port on loopback (`Policy::loopback_dns_ports`), so two VPNs
+    /// on one machine never fight over `127.0.0.1:53`. Last in the enum on
+    /// purpose: an older helper cannot decode it and closes the connection
+    /// instead of binding the wrong port.
+    BindDnsOn { addr: [u8; 4], port: u16 },
 }
 
 /// The helper's answer. `OkFd` is followed by one fd on the socket.
@@ -297,5 +326,15 @@ mod tests {
         assert!(validate_bind_dns(Ipv4Addr::new(100, 64, 0, 7), 22, cg).is_err());
         assert!(validate_bind_dns(Ipv4Addr::new(0, 0, 0, 0), 53, cg).is_err());
         assert!(validate_bind_dns(Ipv4Addr::new(192, 168, 1, 1), 53, cg).is_err());
+    }
+
+    #[test]
+    fn a_loopback_dns_port_is_bound_only_when_the_policy_lists_it() {
+        let cg = Range::CGNAT;
+        assert!(validate_bind_dns_on(Ipv4Addr::LOCALHOST, 60, cg, &[60]).is_ok());
+        assert!(validate_bind_dns_on(Ipv4Addr::LOCALHOST, 53, cg, &[60]).is_ok(), ":53 stays allowed");
+        assert!(validate_bind_dns_on(Ipv4Addr::LOCALHOST, 60, cg, &[]).is_err(), "hop's own helper lists none");
+        assert!(validate_bind_dns_on(Ipv4Addr::LOCALHOST, 61, cg, &[60]).is_err());
+        assert!(validate_bind_dns_on(Ipv4Addr::new(100, 64, 0, 7), 60, cg, &[60]).is_err(), "loopback only");
     }
 }

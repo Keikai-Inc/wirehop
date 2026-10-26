@@ -57,6 +57,16 @@ impl Client {
         })
     }
 
+    /// A UDP socket bound to `addr:port`: a product's own MagicDNS port on
+    /// loopback, which the helper's policy must list. A helper older than
+    /// this request closes the connection, so ask on a connection of its own.
+    pub fn bind_dns_on(&mut self, addr: Ipv4Addr, port: u16) -> Result<OwnedFd> {
+        self.call(&Request::BindDnsOn {
+            addr: addr.octets(),
+            port,
+        })
+    }
+
     /// Route the LAN range `range` into this client's TUN at `tun` (a member
     /// using a gateway). Only RFC 1918 ranges that do not cover this host's own
     /// addresses are accepted.

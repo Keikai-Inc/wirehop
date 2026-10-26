@@ -79,6 +79,7 @@ fn run() -> anyhow::Result<()> {
         Policy {
             allowed_uid: uid,
             range,
+            loopback_dns_ports: &[],
         },
     )
 }

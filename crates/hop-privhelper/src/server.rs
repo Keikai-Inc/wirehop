@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 
 use crate::wire::{recv_msg, send_fd, send_msg};
 use crate::{
-    Range, Reply, Request, bind_dns, create_tun, routes, validate_bind_dns, validate_create_tun,
+    Range, Reply, Request, bind_dns, bind_dns_on, create_tun, routes, validate_bind_dns,
+    validate_bind_dns_on, validate_create_tun,
 };
 
 /// How many TUNs one client may hold at once (one per workspace with the VPN
@@ -22,6 +23,10 @@ pub struct Policy {
     pub allowed_uid: u32,
     /// Every TUN address and block must lie inside this range.
     pub range: Range,
+    /// Ports besides :53 the helper binds on loopback for a client
+    /// ([`Request::BindDnsOn`]): a product's own MagicDNS port. hop's own
+    /// helper lists none.
+    pub loopback_dns_ports: &'static [u16],
 }
 
 /// Accept clients forever, one thread each. Connections from any uid other
@@ -94,6 +99,18 @@ pub fn handle(conn: UnixStream, policy: &Policy) -> Result<()> {
                 s.del_route(tun, net, prefix).map(|()| Made::Nothing)
             }
             Request::Forward { tun, routes } => s.forward(tun, &routes).map(|()| Made::Nothing),
+            Request::BindDnsOn { addr, port } => {
+                let addr = Ipv4Addr::from(addr);
+                validate_bind_dns_on(addr, port, policy.range, policy.loopback_dns_ports)
+                    .and_then(|()| {
+                        anyhow::ensure!(
+                            addr == Ipv4Addr::LOCALHOST || s.tuns.iter().any(|t| t.addr == addr),
+                            "refusing BindPrivPort: {addr} is not the address of a TUN created for this client"
+                        );
+                        bind_dns_on(addr, port)
+                    })
+                    .map(Made::Fd)
+            }
         };
         match result {
             Ok(Made::Nothing) => send_msg(fd, &Reply::Ok)?,
@@ -288,7 +305,7 @@ mod tests {
     fn a_different_uid_is_refused() {
         let (_dir, path) = served(Policy {
             allowed_uid: me().wrapping_add(1),
-            range: Range::CGNAT,
+            range: Range::CGNAT, loopback_dns_ports: &[],
         });
         let err = Client::connect(&path)
             .unwrap()
@@ -301,7 +318,7 @@ mod tests {
     fn out_of_range_requests_are_refused_without_privilege() {
         let (_dir, path) = served(Policy {
             allowed_uid: me(),
-            range: Range::parse("100.70.0.0/16").unwrap(),
+            range: Range::parse("100.70.0.0/16").unwrap(), loopback_dns_ports: &[],
         });
         let mut c = Client::connect(&path).unwrap();
         let err = c.create_tun(Ipv4Addr::new(100, 64, 0, 9), 16).unwrap_err();
@@ -325,7 +342,7 @@ mod tests {
     fn routes_and_forwarding_only_on_this_clients_tun() {
         let (_dir, path) = served(Policy {
             allowed_uid: me(),
-            range: Range::CGNAT,
+            range: Range::CGNAT, loopback_dns_ports: &[],
         });
         let mut c = Client::connect(&path).unwrap();
         let lan = Range::parse("192.168.77.0/24").unwrap();
