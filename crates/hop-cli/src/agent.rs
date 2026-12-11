@@ -1946,10 +1946,10 @@ mod tests {
     #[tokio::test]
     async fn flush_drops_a_spared_connection_that_never_answers() {
         let host = holding_host(None).await; // streams open, nothing ever comes back
-        let client = iroh::endpoint::Builder::empty().bind().await.unwrap();
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
         let host_id = host.id();
         let conn = client.connect(host.addr(), hop_core::proto::ALPN_V4).await.unwrap();
-        let handle = spawn_agent_actor(client.clone());
+        let handle = spawn_agent_actor(client.clone(), None);
         handle
             .tx
             .send(AgentCommand::ConnectDone { host_id, result: Ok(conn.clone()) })

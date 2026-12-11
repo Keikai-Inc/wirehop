@@ -357,7 +357,11 @@ pub async fn authenticate_client_with_pq(
         | ClientMessage::RequestExecV2 { .. }
         | ClientMessage::RequestTunnel { .. }
         | ClientMessage::AnnounceNetdocAuthor { .. }
-        | ClientMessage::RequestAdmin(_) => {
+        | ClientMessage::RequestAdmin(_)
+        // A client agent pings a connection it just dialed to replace a
+        // degraded one, before any session has used it. Rejecting that ping
+        // closed every replacement, so the agent kept the bad path forever.
+        | ClientMessage::Ping => {
             // Authorization order:
             //   0. An *explicit* doc revocation (tombstone) rejects even a
             //      locally-authorized peer. Revocation is an intentional admin
