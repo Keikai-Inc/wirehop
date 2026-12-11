@@ -1,4 +1,6 @@
-use std::{cmp::Ordering, io, ops::Range, str};
+use alloc::vec::Vec;
+use core::{cmp::Ordering, ops::Range, str};
+use std::io;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
@@ -31,7 +33,9 @@ pub struct PartialDecode {
 
 #[allow(clippy::len_without_is_empty)]
 impl PartialDecode {
-    /// Begin decoding a QUIC packet from `bytes`, returning any trailing data not part of that packet
+    /// Begins decoding a QUIC packet from `bytes`.
+    ///
+    /// Returns any trailing data not part of that packet.
     pub fn new(
         bytes: BytesMut,
         cid_parser: &(impl ConnectionIdParser + ?Sized),
@@ -233,9 +237,15 @@ impl BufLen for Vec<u8> {
     }
 }
 
+/// A received packet with header protection removed.
+// TODO(flub): Would be grand to make this typesafe by adding a generic that indicates
+//    whether the payload is encrypted or decrypted.
 pub(crate) struct Packet {
+    /// The decoded header.
     pub(crate) header: Header,
+    /// The encoded header data, with header protection removed (i.e. decrypted).
     pub(crate) header_data: Bytes,
+    /// Packet payload, still encrypted when created, later decrypted in-place.
     pub(crate) payload: BytesMut,
 }
 
@@ -514,9 +524,8 @@ impl PartialEncode {
         crypto: Option<(u64, PathId, &dyn crypto::PacketKey)>,
     ) {
         let Self { header_len, pn, .. } = self;
-        let (pn_len, write_len) = match pn {
-            Some((pn_len, write_len)) => (pn_len, write_len),
-            None => return,
+        let Some((pn_len, write_len)) = pn else {
+            return;
         };
 
         let pn_pos = header_len - pn_len;
@@ -627,7 +636,7 @@ impl ProtectedHeader {
 
     /// Decode a plain header from given buffer, with given [`ConnectionIdParser`].
     pub fn decode(
-        buf: &mut io::Cursor<BytesMut>,
+        buf: &mut io::Cursor<impl AsRef<[u8]>>,
         cid_parser: &(impl ConnectionIdParser + ?Sized),
         supported_versions: &[u32],
         grease_quic_bit: bool,
@@ -1021,6 +1030,7 @@ mod tests {
         use crate::Side;
         use crate::crypto::rustls::{configured_provider, initial_keys, initial_suite_from_provider};
         use rustls::quic::Version;
+        use std::{print, println};
 
         let dcid = ConnectionId::new(&hex!("06b858ec6f80452b"));
         let provider = configured_provider();

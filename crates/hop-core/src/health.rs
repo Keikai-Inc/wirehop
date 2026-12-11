@@ -33,6 +33,13 @@ struct Registry {
     vpn_ladder: Option<String>,
     /// (Unix ms, resident bytes), oldest first; at most `RSS_SAMPLES`.
     rss: std::collections::VecDeque<(u64, u64)>,
+    pq_kex_mode: Option<String>,
+    pq_auth_mode: Option<String>,
+    ml_dsa_fingerprint: Option<String>,
+    warren_psk_enabled: bool,
+    relay_min_protocol_version: Option<String>,
+    last_negotiated_kex: Option<String>,
+    last_pq_auth_status: Option<String>,
 }
 
 /// 24 h of 5-minute resident-memory samples.
@@ -106,6 +113,27 @@ pub struct HealthSnapshot {
     pub netdoc_future_max_lead_secs: u64,
     #[serde(default)]
     pub netdoc_future_last_ms: u64,
+    /// Post-quantum KEX policy (`pq_required` or `pq_prefer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_kex_mode: Option<String>,
+    /// Post-quantum peer auth policy (`pq_required` or `hybrid_migrate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_auth_mode: Option<String>,
+    /// Short SHA-256 fingerprint of this node's `ML-DSA-65` identity key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_dsa_fingerprint: Option<String>,
+    /// Whether a 256-bit symmetric Warren PSK is loaded on this node.
+    #[serde(default)]
+    pub warren_psk_enabled: bool,
+    /// Minimum relay protocol version enforced (`v3`, `v2`, or `v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_min_protocol_version: Option<String>,
+    /// Most recently negotiated TLS 1.3 KEX group (e.g. `X25519MLKEM768`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_negotiated_kex: Option<String>,
+    /// Most recently verified PQ auth status (e.g. `ML-DSA-65 + PSK` / `ML-DSA-65`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pq_auth_status: Option<String>,
 }
 
 /// One peer in the last VPN probe round.
@@ -377,7 +405,37 @@ pub fn snapshot() -> HealthSnapshot {
         netdoc_future_max_lead_secs: iroh_docs::REJECTED_MAX_LEAD_MICROS.load(std::sync::atomic::Ordering::Relaxed)
             / 1_000_000,
         netdoc_future_last_ms: iroh_docs::REJECTED_LAST_AT_MICROS.load(std::sync::atomic::Ordering::Relaxed) / 1000,
+        pq_kex_mode: reg.pq_kex_mode.clone(),
+        pq_auth_mode: reg.pq_auth_mode.clone(),
+        ml_dsa_fingerprint: reg.ml_dsa_fingerprint.clone(),
+        warren_psk_enabled: reg.warren_psk_enabled,
+        relay_min_protocol_version: reg.relay_min_protocol_version.clone(),
+        last_negotiated_kex: reg.last_negotiated_kex.clone(),
+        last_pq_auth_status: reg.last_pq_auth_status.clone(),
     }
+}
+
+/// Record this node's configured post-quantum posture (called at daemon startup).
+pub fn note_pq_posture(
+    pq_kex_mode: &str,
+    pq_auth_mode: &str,
+    ml_dsa_fingerprint: Option<String>,
+    warren_psk_enabled: bool,
+    relay_min_protocol_version: &str,
+) {
+    let mut reg = HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    reg.pq_kex_mode = Some(pq_kex_mode.to_string());
+    reg.pq_auth_mode = Some(pq_auth_mode.to_string());
+    reg.ml_dsa_fingerprint = ml_dsa_fingerprint;
+    reg.warren_psk_enabled = warren_psk_enabled;
+    reg.relay_min_protocol_version = Some(relay_min_protocol_version.to_string());
+}
+
+/// Record the negotiated KEX group and PQ auth status from a live peer session.
+pub fn note_pq_session(info: &crate::pq::PqSessionInfo) {
+    let mut reg = HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    reg.last_negotiated_kex = Some(info.kex_group.clone());
+    reg.last_pq_auth_status = Some(info.auth_label().to_string());
 }
 
 /// [`snapshot`] as the JSON string carried by `DsResponse::Health`.
@@ -406,9 +464,8 @@ mod tests {
     async fn warren_entries_from_a_fast_clock_within_ten_minutes_are_accepted() {
         use std::sync::atomic::Ordering::Relaxed;
         assert_eq!(iroh_docs::MAX_TIMESTAMP_FUTURE_SHIFT, 600_000_000, "ten minutes in µs");
-        let mut rng = rand::rng();
-        let ns = iroh_docs::NamespaceSecret::new(&mut rng);
-        let author = iroh_docs::Author::new(&mut rng);
+        let ns = iroh_docs::NamespaceSecret::from_bytes(&rand::random());
+        let author = iroh_docs::Author::from_bytes(&rand::random());
         let mut store = iroh_docs::store::Store::memory();
         let mut replica = store.new_replica(ns.clone()).unwrap();
         let now_us = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;

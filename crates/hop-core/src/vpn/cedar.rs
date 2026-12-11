@@ -268,6 +268,7 @@ mod tests {
             vpn_endpoint: None,
             site_id: None,
             sandbox: SandboxPolicy::default(),
+            ml_dsa_pub: None,
         }
     }
 

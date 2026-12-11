@@ -1,0 +1,14 @@
+# cargo-deny configuration for WireHop.
+# Security vulnerabilities and yanked crates are strictly denied with ZERO ignores.
+# Only upstream transitive unmaintained notices with no upstream replacement are listed.
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill (unmaintained) via postcard <- iroh-*" },
+    { id = "RUSTSEC-2025-0141", reason = "bincode (unmaintained, frozen) used for wire protocol + ipc-channel" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono (unmaintained) via hop-mcp/netwatch" },
+    { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained) via ratatui/tikv-jemalloc-ctl" },
+    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error (unmaintained) via bao-tree <- iroh-blobs" },
+]

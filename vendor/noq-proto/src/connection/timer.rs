@@ -1,8 +1,14 @@
-use identity_hash::{IdentityHashable, IntMap};
+#[cfg(test)]
+use alloc::vec::Vec;
+
+use identity_hash::IdentityHashable;
 
 use crate::{
-    Instant,
-    connection::qlog::{QlogSink, QlogSinkWithTime},
+    Instant, IntMap,
+    connection::{
+        paths::PathIdKey,
+        qlog::{QlogSink, QlogSinkWithTime},
+    },
 };
 
 use super::PathId;
@@ -27,15 +33,26 @@ pub(crate) enum ConnTimer {
     KeepAlive = 3,
     /// When to invalidate old CID and proactively push new one via NEW_CONNECTION_ID frame
     PushNewCid = 4,
+    /// Grace period after the remote abandoned the last path.
+    ///
+    /// If no new path is opened before this fires, close the connection.
+    /// See <https://www.ietf.org/archive/id/draft-ietf-quic-multipath-21.html#section-3.4-8>
+    NoAvailablePath = 5,
+    /// When to retry NAT traversal probes.
+    ///
+    /// Fires at initial PTO intervals to retransmit probes that got no PATH_RESPONSE.
+    NatTraversalProbeRetry = 6,
 }
 
 impl ConnTimer {
-    const VALUES: [Self; 5] = [
+    const VALUES: [Self; 7] = [
         Self::Idle,
         Self::Close,
         Self::KeyDiscard,
         Self::KeepAlive,
         Self::PushNewCid,
+        Self::NoAvailablePath,
+        Self::NatTraversalProbeRetry,
     ];
 }
 
@@ -46,32 +63,29 @@ pub(crate) enum PathTimer {
     /// When to abandon a path after no activity
     PathIdle = 1,
     /// When to give up on validating a new path from RFC9000 migration
-    PathValidation = 2,
+    PathValidationFailed = 2,
     /// When to resend an on-path path challenge deemed lost
     PathChallengeLost = 3,
-    /// When to give up on validating a new (multi)path
-    PathOpen = 4,
     /// When to send a `PING` frame to keep the path alive
-    PathKeepAlive = 5,
+    PathKeepAlive = 4,
     /// When pacing will allow us to send a packet
-    Pacing = 6,
+    Pacing = 5,
     /// When to send an immediate ACK if there are unacked ack-eliciting packets of the peer
-    MaxAckDelay = 7,
+    MaxAckDelay = 6,
     /// When to clean up state for an abandoned path
-    DiscardPath = 8,
+    PathDrained = 7,
 }
 
 impl PathTimer {
-    pub(super) const VALUES: [Self; 9] = [
+    pub(super) const VALUES: [Self; 8] = [
         Self::LossDetection,
         Self::PathIdle,
-        Self::PathValidation,
+        Self::PathValidationFailed,
         Self::PathChallengeLost,
-        Self::PathOpen,
         Self::PathKeepAlive,
         Self::Pacing,
         Self::MaxAckDelay,
-        Self::DiscardPath,
+        Self::PathDrained,
     ];
 }
 
@@ -81,7 +95,7 @@ impl PathTimer {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TimerTable {
     generic: [Option<Instant>; ConnTimer::VALUES.len()],
-    path_timers: SmallMap<PathId, PathTimerTable, STACK_TIMERS>,
+    path_timers: SmallMap<PathIdKey, PathTimerTable, STACK_TIMERS>,
 }
 
 /// For how many paths we keep the timers on the stack, before spilling onto the heap.
@@ -105,7 +119,7 @@ impl<K, V, const SIZE: usize> Default for SmallMap<K, V, SIZE> {
 
 impl<K, V, const SIZE: usize> SmallMap<K, V, SIZE>
 where
-    K: std::cmp::Eq + std::hash::Hash + IdentityHashable,
+    K: Eq + core::hash::Hash + IdentityHashable,
 {
     fn insert(&mut self, key: K, value: V) -> Option<V> {
         // check stack for space
@@ -113,7 +127,7 @@ where
             match el {
                 Some((k, v)) => {
                     if *k == key {
-                        let old_value = std::mem::replace(v, value);
+                        let old_value = core::mem::replace(v, value);
                         return Some(old_value);
                     }
                 }
@@ -145,7 +159,6 @@ where
         self.heap.as_mut().and_then(|h| h.remove(key))
     }
 
-    #[cfg(test)]
     fn get(&self, key: &K) -> Option<&V> {
         for (k, v) in self.stack.iter().filter_map(|v| v.as_ref()) {
             if k == key {
@@ -230,6 +243,10 @@ impl PathTimerTable {
         self.timers[timer as usize] = Some(time);
     }
 
+    fn get(&self, timer: PathTimer) -> Option<Instant> {
+        self.timers[timer as usize]
+    }
+
     fn stop(&mut self, timer: PathTimer) {
         self.timers[timer as usize] = None;
     }
@@ -257,11 +274,11 @@ impl TimerTable {
             Timer::Conn(timer) => {
                 self.generic[timer as usize] = Some(time);
             }
-            Timer::PerPath(path_id, timer) => match self.path_timers.get_mut(&path_id) {
+            Timer::PerPath(path_id, timer) => match self.path_timers.get_mut(&PathIdKey(path_id)) {
                 None => {
                     let mut table = PathTimerTable::default();
                     table.set(timer, time);
-                    self.path_timers.insert(path_id, table);
+                    self.path_timers.insert(PathIdKey(path_id), table);
                 }
                 Some(table) => {
                     table.set(timer, time);
@@ -269,6 +286,14 @@ impl TimerTable {
             },
         }
         qlog.emit_timer_set(timer, time);
+    }
+
+    #[allow(unused)]
+    pub(super) fn get(&self, timer: Timer) -> Option<Instant> {
+        match timer {
+            Timer::Conn(timer) => self.generic[timer as usize],
+            Timer::PerPath(path_id, timer) => self.path_timers.get(&PathIdKey(path_id))?.get(timer),
+        }
     }
 
     pub(super) fn set_or_stop(
@@ -289,7 +314,7 @@ impl TimerTable {
                 self.generic[timer as usize] = None;
             }
             Timer::PerPath(path_id, timer) => {
-                if let Some(e) = self.path_timers.get_mut(&path_id) {
+                if let Some(e) = self.path_timers.get_mut(&PathIdKey(path_id)) {
                     e.stop(timer);
                 }
             }
@@ -300,7 +325,7 @@ impl TimerTable {
     /// Stops all per-path timers
     pub(super) fn stop_per_path(&mut self, path_id: PathId, qlog: QlogSinkWithTime<'_>) {
         for timer in PathTimer::VALUES {
-            if let Some(e) = self.path_timers.get_mut(&path_id) {
+            if let Some(e) = self.path_timers.get_mut(&PathIdKey(path_id)) {
                 e.stop(timer);
                 qlog.emit_timer_stop(Timer::PerPath(path_id, timer));
             }
@@ -308,7 +333,7 @@ impl TimerTable {
     }
 
     /// Get the next queued timeout
-    pub(super) fn peek(&mut self) -> Option<Instant> {
+    pub(super) fn peek(&self) -> Option<Instant> {
         // TODO: this is currently linear in the number of paths
 
         let min_generic = self.generic.iter().filter_map(|&x| x).min();
@@ -351,7 +376,7 @@ impl TimerTable {
         }
 
         let mut res = None;
-        for (path_id, timers) in self.path_timers.iter_mut() {
+        for (PathIdKey(path_id), timers) in self.path_timers.iter_mut() {
             if let Some((timer, time)) = timers.expire_before(now) {
                 res = Some((Timer::PerPath(*path_id, timer), time));
                 break;
@@ -382,7 +407,7 @@ impl TimerTable {
         }
 
         for timer in PathTimer::VALUES {
-            for (path_id, timers) in self.path_timers.iter() {
+            for (PathIdKey(path_id), timers) in self.path_timers.iter() {
                 if let Some(time) = timers.timers[timer as usize] {
                     values.push((Timer::PerPath(*path_id, timer), time));
                 }
@@ -395,7 +420,8 @@ impl TimerTable {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use alloc::vec;
+    use core::time::Duration;
 
     use crate::connection::qlog::QlogSink;
 

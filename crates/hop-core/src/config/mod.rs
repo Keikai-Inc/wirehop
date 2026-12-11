@@ -204,7 +204,7 @@ pub fn load_or_generate_identity(config_dir: &Path) -> Result<SecretKey> {
             .map_err(|_| anyhow::anyhow!("Secret key must be 32 bytes"))?;
         Ok(SecretKey::from_bytes(&key_array))
     } else {
-        let key = SecretKey::generate(&mut rand::rng());
+        let key = SecretKey::generate();
         let public = key.public();
 
         let file = IdentityFile {
@@ -359,6 +359,11 @@ pub struct Peer {
     /// Sandbox restrictions for this peer (default: unrestricted).
     #[serde(default, skip_serializing_if = "sandbox_is_unrestricted")]
     pub sandbox: crate::sandbox::SandboxPolicy,
+    /// Peer's pinned FIPS 204 `ML-DSA-65` post-quantum public key (base64url).
+    /// Pinned at invite redemption or first PQ upgrade; once pinned, classical
+    /// downgrade or key substitution is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_dsa_pub: Option<String>,
 }
 
 /// Authorized peers store.
@@ -424,6 +429,7 @@ impl PeersStore {
                 vpn_endpoint: None,
                 site_id: None,
                 sandbox,
+                ml_dsa_pub: None,
             });
         }
     }
@@ -455,6 +461,26 @@ impl PeersStore {
             .iter()
             .find(|p| p.node_id == id_str)
             .and_then(|p| p.username.as_deref())
+    }
+
+    /// Look up the pinned `ML-DSA-65` public key (base64url) for `node_id`.
+    pub fn peer_ml_dsa_pub(&self, node_id: &PublicKey) -> Option<&str> {
+        let id_str = node_id.to_string();
+        self.peers
+            .iter()
+            .find(|p| p.node_id == id_str)
+            .and_then(|p| p.ml_dsa_pub.as_deref())
+    }
+
+    /// Pin or update the `ML-DSA-65` public key (base64url) for `node_id`.
+    pub fn set_peer_ml_dsa_pub(&mut self, node_id: &PublicKey, ml_dsa_pub: String) -> bool {
+        let id_str = node_id.to_string();
+        if let Some(p) = self.peers.iter_mut().find(|p| p.node_id == id_str) {
+            p.ml_dsa_pub = Some(ml_dsa_pub);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn remove_peer(&mut self, node_id_prefix: &str) -> bool {
@@ -492,6 +518,9 @@ pub struct KnownHost {
     /// Fleet groups this host belongs to (e.g., role names from aggregate invites).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    /// Host's pinned FIPS 204 `ML-DSA-65` post-quantum public key (base64url).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_dsa_pub: Option<String>,
 }
 
 /// Known hosts store.
@@ -527,6 +556,7 @@ impl KnownHostsStore {
                 added_at: chrono_now(),
                 relay_url,
                 groups: Vec::new(),
+                ml_dsa_pub: None,
             });
         }
     }
@@ -556,6 +586,7 @@ impl KnownHostsStore {
                 added_at: chrono_now(),
                 relay_url,
                 groups: Vec::new(),
+                ml_dsa_pub: None,
             });
         }
 
@@ -586,6 +617,26 @@ impl KnownHostsStore {
             .iter()
             .find(|h| h.name == name)
             .map(|h| h.node_id.as_str())
+    }
+
+    /// Look up the pinned `ML-DSA-65` public key (base64url) for `node_id`.
+    pub fn host_ml_dsa_pub(&self, node_id: &PublicKey) -> Option<&str> {
+        let id_str = node_id.to_string();
+        self.hosts
+            .iter()
+            .find(|h| h.node_id == id_str)
+            .and_then(|h| h.ml_dsa_pub.as_deref())
+    }
+
+    /// Pin or update the `ML-DSA-65` public key (base64url) for `node_id`.
+    pub fn set_host_ml_dsa_pub(&mut self, node_id: &PublicKey, ml_dsa_pub: String) -> bool {
+        let id_str = node_id.to_string();
+        if let Some(h) = self.hosts.iter_mut().find(|h| h.node_id == id_str) {
+            h.ml_dsa_pub = Some(ml_dsa_pub);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -666,6 +717,28 @@ pub struct HostConfig {
     /// invite). Set e.g. to 30 days to keep the roster self-cleaning.
     #[serde(default)]
     pub prune_after_secs: Option<u64>,
+
+    /// Post-quantum peer authentication mode: `"pq_required"` (default for all
+    /// new hosts/warrens, fail-closed on classical Ed25519-only peers) or
+    /// `"hybrid_migrate"` (temporary opt-in for rolling fleet upgrades).
+    /// Overridden by `HOP_PQ_AUTH`.
+    #[serde(default = "default_pq_auth")]
+    pub pq_auth: String,
+
+    /// Post-quantum key exchange mode: `"pq_required"` (default for all new
+    /// hosts/warrens, permitting only `X25519MLKEM768` / ML-KEM hybrid groups)
+    /// or `"pq_prefer"` (explicit legacy migration fallback to `X25519`).
+    /// Overridden by `HOP_PQ_KEX`.
+    #[serde(default = "default_pq_kex")]
+    pub pq_kex: String,
+}
+
+fn default_pq_auth() -> String {
+    "pq_required".to_string()
+}
+
+fn default_pq_kex() -> String {
+    "pq_required".to_string()
 }
 
 fn default_audit_level() -> crate::audit::AuditLevel {
@@ -711,6 +784,8 @@ impl Default for HostConfig {
             audit_level: default_audit_level(),
             require_explicit_access: false,
             prune_after_secs: None,
+            pq_auth: default_pq_auth(),
+            pq_kex: default_pq_kex(),
         }
     }
 }
@@ -973,6 +1048,7 @@ mod tests {
             added_at: "0".into(),
             relay_url: None,
             groups: Vec::new(),
+            ml_dsa_pub: None,
         };
         let json = serde_json::to_string(&host).unwrap();
         assert!(!json.contains("groups"));

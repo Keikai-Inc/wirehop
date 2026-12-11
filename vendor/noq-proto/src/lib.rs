@@ -1,4 +1,4 @@
-//! Low-level protocol logic for the QUIC protoocol
+//! Low-level protocol logic for the QUIC protocol.
 //!
 //! noq-proto contains a fully deterministic implementation of QUIC protocol logic. It contains
 //! no networking code and does not get any relevant timestamps from the operating system. Most
@@ -13,13 +13,23 @@
 //! managing a single connection and all the related state (such as streams).
 
 #![cfg_attr(not(fuzzing), warn(missing_docs))]
-#![cfg_attr(test, allow(dead_code))]
 // Fixes welcome:
 #![allow(clippy::too_many_arguments)]
 #![warn(unreachable_pub)]
 #![warn(clippy::use_self)]
+// The crate does not (yet) support no_std, this setup however allows us to work
+// with the `core::prelude` while still linking alloc and std. This forces all
+// non-core imports to be explicit rather than rely on the std prelude.
+#![no_std]
+#![warn(
+    clippy::alloc_instead_of_core,
+    clippy::std_instead_of_alloc,
+    clippy::std_instead_of_core
+)]
+extern crate alloc;
+extern crate std;
 
-use std::{
+use core::{
     fmt,
     net::{IpAddr, SocketAddr},
     ops,
@@ -34,6 +44,7 @@ mod tests;
 pub mod transport_parameters;
 mod varint;
 
+use identity_hash::IdentityHashable;
 pub use varint::{VarInt, VarIntBoundsExceeded};
 
 #[cfg(feature = "bloom")]
@@ -47,7 +58,7 @@ pub use crate::connection::{
     ConnectionStats, Datagrams, Event, FinishError, FrameStats, MultipathNotNegotiated,
     NetworkChangeHint, PathAbandonReason, PathError, PathEvent, PathId, PathStats, PathStatus,
     ReadError, ReadableError, RecvStream, RttEstimator, SendDatagramError, SendStream,
-    SetPathStatusError, ShouldTransmit, StreamEvent, Streams, UdpStats, WriteError, Written,
+    SetPathStatusError, ShouldTransmit, StreamAffinity, StreamEvent, Streams, UdpStats, WriteError,
 };
 #[cfg(test)]
 use test_strategy::Arbitrary;
@@ -56,8 +67,6 @@ use test_strategy::Arbitrary;
 pub use rustls;
 
 mod config;
-#[cfg(doc)]
-pub use config::DEFAULT_CONCURRENT_MULTIPATH_PATHS_WHEN_ENABLED;
 pub use config::{
     AckFrequencyConfig, ClientConfig, ConfigError, EndpointConfig, IdleTimeout, MtuDiscoveryConfig,
     ServerConfig, StdSystemTime, TimeSource, TransportConfig, ValidationTokenConfig,
@@ -114,10 +123,51 @@ pub use token_memory_cache::TokenMemoryCache;
 pub mod n0_nat_traversal;
 
 // Deal with time
+pub(crate) use core::time::Duration;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-pub(crate) use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub(crate) use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub(crate) use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub(crate) use web_time::{Instant, SystemTime, UNIX_EPOCH};
+
+// Deal with hash maps
+#[expect(clippy::disallowed_types)]
+pub(crate) type HashMap<K, V, S = std::hash::RandomState> = std::collections::HashMap<K, V, S>;
+#[cfg(any(test, feature = "bloom"))]
+#[expect(clippy::disallowed_types)]
+pub(crate) type HashSet<T, S = std::hash::RandomState> = std::collections::HashSet<T, S>;
+#[expect(clippy::disallowed_types)]
+pub(crate) type FxHashMap<K, V> = rustc_hash::FxHashMap<K, V>;
+#[expect(clippy::disallowed_types)]
+pub(crate) type FxHashSet<T> = rustc_hash::FxHashSet<T>;
+#[expect(clippy::disallowed_types)]
+pub(crate) type IntMap<K, V> = identity_hash::IntMap<K, V>;
+pub(crate) mod hash_map {
+    #[expect(clippy::disallowed_types)]
+    pub(crate) type Entry<'a, K, V> = std::collections::hash_map::Entry<'a, K, V>;
+
+    #[expect(clippy::disallowed_types)]
+    pub(crate) type OccupiedEntry<'a, K, V> = std::collections::hash_map::OccupiedEntry<'a, K, V>;
+}
+
+/// Float math that needs `std`
+///
+/// Some `f64` methods are in `std` but not in `core`. A build without `std` must replace
+/// them with a crate such as `libm`. Only this module calls them, to keep the replacement in
+/// one place.
+pub(crate) mod math {
+    #[expect(clippy::disallowed_methods)]
+    pub(crate) fn round(x: f64) -> f64 {
+        x.round()
+    }
+    #[expect(clippy::disallowed_methods)]
+    pub(crate) fn cbrt(x: f64) -> f64 {
+        x.cbrt()
+    }
+    #[expect(clippy::disallowed_methods)]
+    pub(crate) fn powi(x: f64, n: i32) -> f64 {
+        x.powi(n)
+    }
+}
 
 #[cfg(feature = "bench")]
 pub mod bench_exports {
@@ -132,6 +182,9 @@ pub mod fuzzing {
     pub use crate::packet::PartialDecode;
     pub use crate::transport_parameters::TransportParameters;
     pub use bytes::{BufMut, BytesMut};
+
+    #[cfg(feature = "arbitrary")]
+    use alloc::vec::Vec;
 
     #[cfg(feature = "arbitrary")]
     use arbitrary::{Arbitrary, Result, Unstructured};
@@ -248,7 +301,7 @@ impl fmt::Display for Dir {
 /// Identifier for a stream within a particular connection
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[cfg_attr(test, derive(Arbitrary))]
-pub struct StreamId(#[cfg_attr(test, strategy(crate::varint::varint_u64()))] u64);
+pub struct StreamId(#[cfg_attr(test, strategy(varint::varint_u64()))] u64);
 
 impl fmt::Display for StreamId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -330,6 +383,20 @@ impl<'arbitrary> arbitrary::Arbitrary<'arbitrary> for StreamId {
     }
 }
 
+/// An internal map key that uses identity hashing for [`StreamId`].
+///
+/// Keeps [`IdentityHashable`] out of the public [`StreamId`] API.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+struct StreamIdKey(StreamId);
+
+impl IdentityHashable for StreamIdKey {}
+
+impl core::hash::Hash for StreamIdKey {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.0);
+    }
+}
+
 /// An outgoing packet
 #[derive(Debug)]
 #[must_use]
@@ -368,19 +435,63 @@ const MAX_STREAM_COUNT: u64 = 1 << 60;
 /// Including the local ensures good behavior when the host has multiple IP addresses on the same
 /// subnet and zero-length connection IDs are in use or when multipath is enabled and multiple
 /// paths exist with the same remote, but different local IP interfaces.
+///
+/// `FourTuple` implements `From<SocketAddr>`, which expands to [`Self::from_remote`].
 #[derive(Hash, Eq, PartialEq, Copy, Clone)]
 pub struct FourTuple {
-    /// The remote side of this tuple
-    pub remote: SocketAddr,
+    /// The remote side of this tuple.
+    remote: SocketAddr,
     /// The local side of this tuple.
     ///
     /// The socket is irrelevant for our intents and purposes:
     /// When we send, we can only specify the `src_ip`, not the source port.
     /// So even if we track the port, we won't be able to make use of it.
-    pub local_ip: Option<IpAddr>,
+    local_ip: Option<IpAddr>,
 }
 
 impl FourTuple {
+    /// Creates a new [`FourTuple`].
+    pub fn new(mut remote: SocketAddr, local_ip: Option<IpAddr>) -> Self {
+        if let SocketAddr::V6(socket_addr) = &mut remote {
+            // RFC3493 §3.3
+            // > (…) applications should set this field to zero when constructing a sockaddr_in6,
+            // > and ignore this field in a sockaddr_in6 structure constructed by the system.
+            //
+            // This is cleared so that comparisons of remotes are guaranteed to be meaningful: two
+            // socket addresses with the same contents should not differ if only the flow label
+            // differs
+            socket_addr.set_flowinfo(0);
+
+            // NOTE: not all multicast addresses require a scope. Use `Ipv6Addr::multicast_scope`
+            // when stabilized (<https://github.com/rust-lang/rust/issues/27709>)
+            let requires_scope_id =
+                socket_addr.ip().is_unicast_link_local() || socket_addr.ip().is_multicast();
+            if !requires_scope_id {
+                // Keep the scope id only when it might be relevant. This ensure network paths can
+                // be compared meaningfully while keeping it when it's important (mainly link local
+                // addresses)
+                socket_addr.set_scope_id(0);
+            }
+        }
+
+        Self { remote, local_ip }
+    }
+
+    /// Creates a new [`FourTuple`] without a known local address.
+    pub fn from_remote(remote: SocketAddr) -> Self {
+        Self::new(remote, None)
+    }
+
+    /// Returns the remote address of the network path.
+    pub fn remote(&self) -> SocketAddr {
+        self.remote
+    }
+
+    /// Returns the local address of the network path.
+    pub fn local_ip(&self) -> Option<IpAddr> {
+        self.local_ip
+    }
+
     /// Returns whether we think the other address probably represents the same path
     /// as ours.
     ///
@@ -391,25 +502,8 @@ impl FourTuple {
     /// Note that because of this, the following calls might differ:
     /// - `a.is_probably_same_path(b)`
     /// - `b.is_probably_same_path(a)`
-    pub fn is_probably_same_path(&self, other: &Self) -> bool {
+    pub(crate) fn is_probably_same_path(&self, other: &Self) -> bool {
         self.remote == other.remote && (self.local_ip.is_none() || self.local_ip == other.local_ip)
-    }
-
-    /// Updates this tuple's local address iff
-    /// - it was unset before,
-    /// - the other tuple has the same remote, and
-    /// - the other tuple has a local address set.
-    ///
-    /// Returns whether this and the other remote are now fully equal.
-    pub fn update_local_if_same_remote(&mut self, other: &Self) -> bool {
-        if self.remote != other.remote {
-            return false;
-        }
-        if self.local_ip.is_some() && self.local_ip != other.local_ip {
-            return false;
-        }
-        self.local_ip = other.local_ip;
-        true
     }
 }
 
@@ -431,5 +525,12 @@ impl fmt::Display for FourTuple {
 impl fmt::Debug for FourTuple {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self, f)
+    }
+}
+
+/// Converts a [`SocketAddr`] to a [`FourTuple`] via [`FourTuple::from_remote`].
+impl From<SocketAddr> for FourTuple {
+    fn from(value: SocketAddr) -> Self {
+        Self::from_remote(value)
     }
 }

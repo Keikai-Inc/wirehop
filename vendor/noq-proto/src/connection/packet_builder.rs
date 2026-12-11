@@ -1,5 +1,5 @@
 use bytes::{BufMut, Bytes};
-use rand::Rng;
+use rand::RngExt;
 use tracing::{debug, trace, trace_span};
 
 use super::{Connection, PathId, SentFrames, TransmitBuf, spaces::SentPacket};
@@ -49,7 +49,6 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         path_id: PathId,
         dst_cid: ConnectionId,
         buffer: &'a mut TransmitBuf<'b>,
-        ack_eliciting: bool,
         conn: &mut Connection,
     ) -> Option<Self>
     where
@@ -98,7 +97,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         let number = PacketNumber::new(
             packet_number,
-            space.for_path(path_id).largest_acked_packet.unwrap_or(0),
+            space.for_path(path_id).largest_acked_packet_pn.unwrap_or(0),
         );
         let header = match level {
             EncryptionLevel::OneRtt => Header::Short {
@@ -171,7 +170,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             min_size,
             tag_len,
             level,
-            ack_eliciting,
+            ack_eliciting: false,
             qlog,
             sent_frames: SentFrames::default(),
             _span: span,
@@ -241,6 +240,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     ) {
         let frame = frame.into();
         frame.encode(&mut self.frame_space_mut());
+        self.ack_eliciting |= frame.is_ack_eliciting();
         stats.record(frame.get_type());
         self.qlog.record(&frame);
         match msg {
@@ -255,7 +255,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
     /// The [`BufMut::remaining_mut`] call on the returned buffer indicates the amount of
     /// space available to write QUIC frames into.
     // In rust 1.82 we can use `-> impl BufMut + use<'_, 'a, 'b>`
-    pub(super) fn frame_space_mut(&mut self) -> bytes::buf::Limit<&mut TransmitBuf<'b>> {
+    fn frame_space_mut(&mut self) -> bytes::buf::Limit<&mut TransmitBuf<'b>> {
         self.buf.limit(self.frame_space_remaining())
     }
 
@@ -286,6 +286,15 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             false => 0,
         };
 
+        let is_mtud_probe =
+            conn.path_data(path_id).mtud.in_flight_mtu_probe() == Some(packet_number);
+        {
+            let path_stats = conn.path_stats.get_mut(path_id);
+            path_stats.sent_packets += 1;
+            path_stats.sent_bytes += size as u64;
+            path_stats.sent_plpmtud_probes += is_mtud_probe as u64;
+        }
+
         let packet = SentPacket {
             path_generation: conn.paths.get_mut(&path_id).unwrap().data.generation(),
             largest_acked: sent.largest_acked,
@@ -293,6 +302,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             size,
             ack_eliciting,
             retransmits: sent.retransmits,
+            path_retransmits: sent.path_retransmits,
             stream_frames: sent.stream_frames,
         };
 
@@ -307,10 +317,13 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 conn.spaces[space_id]
                     .for_path(path_id)
                     .time_of_last_ack_eliciting_packet = Some(now);
-                if conn.permit_idle_reset {
+                if conn.path_data(path_id).permit_idle_reset {
                     conn.reset_idle_timeout(now, space_id.kind(), path_id);
                 }
-                conn.permit_idle_reset = false;
+                conn.path_data_mut(path_id).permit_idle_reset = false;
+                conn.path_data_mut(path_id)
+                    .congestion
+                    .on_packet_sent(now, size, packet_number)
             }
             conn.set_loss_detection_timer(now, path_id);
             conn.path_data_mut(path_id).pacing.on_transmit(size);
@@ -406,13 +419,13 @@ pub(super) enum PadDatagram {
     ToMinMtu,
 }
 
-impl std::ops::BitOrAssign for PadDatagram {
+impl core::ops::BitOrAssign for PadDatagram {
     fn bitor_assign(&mut self, rhs: Self) {
         *self = *self | rhs;
     }
 }
 
-impl std::ops::BitOr for PadDatagram {
+impl core::ops::BitOr for PadDatagram {
     type Output = Self;
 
     fn bitor(self, rhs: Self) -> Self::Output {

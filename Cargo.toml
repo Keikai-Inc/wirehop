@@ -3,7 +3,7 @@ members = ["crates/hop-cli", "crates/hop-core", "crates/hop-invite", "crates/hop
 resolver = "2"
 
 [workspace.package]
-version = "0.9.40"
+version = "0.10.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Keikai-Inc/wirehop"
@@ -22,27 +22,22 @@ hop-mcp-server = { path = "crates/hop-mcp-server" }
 hop-vt = { path = "crates/hop-vt", package = "wirehop-vt" }
 
 # Networking
-# iroh referenced as a crates.io version so the [patch.crates-io] below redirects
-# it AND the transitive iroh deps of iroh-docs/blobs/gossip to our fork (single
-# iroh instance). The fork is iroh 0.97.0 + our relay-cascade fix.
-# `address-lookup-mdns`: local-network (mDNS) peer discovery so same-LAN warren
-# members find each other's CURRENT address directly — fast recovery after a peer
-# restarts/roams without waiting on n0 DNS propagation or a relay hairpin.
-# default-features off drops iroh's `metrics` + `portmapper` (UPnP — pulls
-# igd-next/xml-rs) defaults hop never uses; keep mDNS discovery + the macOS fast
-# datapath. The iroh-* siblings likewise drop `rpc` (irpc) + `metrics`, keeping
-# only the local fs store / gossip net hop actually uses.
-iroh = { version = "0.97", default-features = false, features = ["address-lookup-mdns", "fast-apple-datapath"] }
+# iroh 1.7.0 (vendored in vendor/iroh with 4 surgical patches: hop-relay-fix,
+# addr_filter on direct addrs, Endpoint::reset_node, and Builder::ca_crypto_provider;
+# Builder::crypto_provider and close_all_active_relays join_next are now upstream).
+# iroh-base, iroh-relay, and iroh-dns come stock from crates.io at 1.7.0 (closing
+# all 7 late-2026 advisories including Relay Protocol v3 / GHSA-6c8f-xpqm-ff3v).
+iroh = { version = "1.7", default-features = false, features = ["fast-apple-datapath", "tls-aws-lc-rs"] }
+iroh-mdns-address-lookup = "0.6"
 # iroh-docs CRDT + its mandatory companions (content-addressed values via blobs,
-# live replication via gossip). Stable lockstep matched to iroh 0.97.
-iroh-docs = { version = "0.97", default-features = false, features = ["fs-store"] }
-iroh-gossip = { version = "0.97", default-features = false, features = ["net"] }
-iroh-blobs = { version = "0.99", default-features = false, features = ["fs-store"] }
+# live replication via gossip). Lockstep with iroh 1.x.
+iroh-docs = { version = "0.101", default-features = false, features = ["fs-store"] }
+iroh-gossip = { version = "0.101", default-features = false, features = ["net"] }
+iroh-blobs = { version = "0.103", default-features = false, features = ["fs-store"] }
 # The TLS crypto provider for iroh's QUIC handshake (hop_net::EndpointOptions):
 # rustls' aws-lc-rs provider is the one with the hybrid post-quantum
-# X25519MLKEM768 group; `prefer-post-quantum` offers it first. Same 0.23 line
-# iroh uses, so the provider type is the one its Builder takes.
-rustls = { version = "0.23.33", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+# X25519MLKEM768 group; `prefer-post-quantum` offers it first.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 
 # Async runtime
 tokio = { version = "1", features = ["macros", "net", "process", "rt", "rt-multi-thread", "sync", "time", "signal"] }
@@ -70,6 +65,8 @@ ratatui = "0.29"
 rand = "0.9"
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
+fips204 = "0.5"
+zeroize = { version = "1.8", features = ["derive"] }
 sha2 = "0.10"
 base64 = "0.22"
 hex = "0.4"
@@ -96,7 +93,7 @@ landlock = "0.4"
 # Compression & Hashing — hop only does bulk compress/decompress at a fixed
 # level; drop `zdict_builder` (dictionary training, unused). Keep `legacy` (decode
 # old peers' streams) + `arrays` (SIMD).
-zstd = { version = "0.13", default-features = false, features = ["legacy", "arrays"] }
+zstd = { version = "0.13.4", default-features = false, features = ["legacy", "arrays"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 # Datastore
@@ -113,35 +110,19 @@ tempfile = "3"
 # connections (the fix was filed upstream at quinn-rs/quinn); if not, patch
 # `quinn` instead. Tracked as a Phase 1 robustness item.
 [patch.crates-io]
-# See docs/technical/iroh-fork.md for what is in the fork, why crates.io
-# publishing is blocked by it, and the measured cost of moving to upstream 1.1.
+# See docs/technical/iroh-fork.md for the exact surgical patches carried on top
+# of upstream iroh 1.7.0, noq-proto 1.7.0, and iroh-docs 0.101.0.
 #
-# Redirect iroh AND its sibling workspace crates (iroh-base, iroh-relay) to our
-# fork: upstream iroh 0.97.0 + the macOS relay-connection-cascade fix +
-# `Builder::crypto_provider` (hybrid post-quantum key exchange). All three
-# must be patched together — iroh-docs/blobs/gossip pull iroh-base/iroh-relay
-# from crates.io, and mixing those with the fork's copies yields two iroh_base
-# versions (PublicKey type mismatch).
-iroh = { git = "https://github.com/thedracle/iroh.git", branch = "hop-relay-fix-0.97-closedrain-pq" }
-iroh-base = { git = "https://github.com/thedracle/iroh.git", branch = "hop-relay-fix-0.97-closedrain-pq" }
-iroh-relay = { git = "https://github.com/thedracle/iroh.git", branch = "hop-relay-fix-0.97-closedrain-pq" }
-# noq-proto (n0's quinn fork, the QUIC engine under iroh 0.97) vendored + patched:
-# SentPacket.largest_acked was an FxHashMap<PathId,u64> allocated per sent packet
-# and retained ×concurrent-paths → a multi-GB leak under multipath. Our copy makes
-# it an inline TinyVec (no per-packet heap alloc for the common 1-2 path case), so
-# multipath can be re-enabled without the bleed. See vendor/noq-proto.
-# Also: an Initial packet never joins a GSO batch whose segment is under 1200
-# bytes (it is padded to 1200, which misaligned the batch; hit by servers when a
-# hybrid post-quantum ClientHello spans two datagrams). In src/connection/mod.rs.
+# iroh 1.7.0: hop-relay-fix (macOS AF_ROUTE cascade prevention), addr_filter on
+# direct NAT-traversal candidates, Endpoint::reset_node, and Builder::ca_crypto_provider.
+# Builder::crypto_provider and close_all_active_relays join_next are now upstream.
+# iroh-base 1.7.0, iroh-relay 1.7.0, and iroh-dns 1.7.0 come stock from crates.io.
+iroh = { path = "vendor/iroh" }
+# noq-proto 1.7.0: inline TinyVec LargestAckedPns, Initial-packet GSO alignment
+# (d092f9a), abandon_path packet retransmit (96346a9), overdue PTO re-arm (95b4c8f).
 noq-proto = { path = "vendor/noq-proto" }
-# iroh-docs 0.97.0 vendored + patched: the docs actor spawned a reply-streamer
-# task into a JoinSet for every ListAuthors/ListReplicas/GetMany query and never
-# join_next'd it, so each finished task's cell stayed allocated for the life of
-# the daemon (~20 KB/s on a host that polls its netdoc, 1.6 GB/day). Upstream
-# fixed it in 0.101 (which needs iroh 1.x); this is that one-arm backport. See
-# vendor/iroh-docs/src/actor.rs (`join_next`) and docs/technical/iroh-fork.md.
-# Also hop's fix to MAX_TIMESTAMP_FUTURE_SHIFT (0.6 s, not 10 min: a ms value
-# compared with µs timestamps) plus refusal counters, in src/sync.rs.
+# iroh-docs 0.101.0: actor join_next drain and MAX_TIMESTAMP_FUTURE_SHIFT µs fix
+# are now upstream; only the 3 clock-skew refusal telemetry atomics remain.
 iroh-docs = { path = "vendor/iroh-docs" }
 
 [profile.release]

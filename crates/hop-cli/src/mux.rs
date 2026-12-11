@@ -261,6 +261,8 @@ pub enum AuthStep {
         desired_name: Option<String>,
         /// Legacy (pre-hop/4) tokens carry the warren ticket themselves.
         warren_ticket: Option<String>,
+        /// Host's pinned ML-DSA-65 public key carried in the invite token.
+        host_ml_dsa_pub: Option<String>,
     },
 }
 
@@ -330,6 +332,14 @@ pub fn resolve_target(
             .transpose()
             .context("Invalid relay URL in invite token")?;
         let desired_name = cli_name.map(String::from).or(token.host_name);
+        // Validate and stage the host's pinned ML-DSA-65 public key so the agent
+        // verifies the server's PQ handshake BEFORE the invite secret is sent.
+        if let Some(ref pk_b64) = token.host_ml_dsa_pub {
+            hop_core::pq::MlDsaPublicKey::from_b64(pk_b64)
+                .context("Invalid host ML-DSA-65 public key in invite token")?;
+            let pin_path = config_dir.join(format!("pq-pin-{host_id}.pub"));
+            let _ = hop_core::config::write_secret_file(&pin_path, pk_b64);
+        }
         crate::agent_out::banner(&format!("Connecting to host {}...", host_id.fmt_short()));
         return Ok(ConnectPlan {
             host_id,
@@ -338,6 +348,7 @@ pub fn resolve_target(
                 secret: token.secret.as_bytes().to_vec(),
                 desired_name,
                 warren_ticket: token.warren_ticket,
+                host_ml_dsa_pub: token.host_ml_dsa_pub,
             },
         });
     }
@@ -417,7 +428,7 @@ pub async fn finish_auth_and_request(
         AuthStep::None => {
             proto::write_message(write, session_request).await?;
         }
-        AuthStep::Invite { secret, desired_name, warren_ticket } => {
+        AuthStep::Invite { secret, desired_name, warren_ticket, host_ml_dsa_pub } => {
             proto::write_message(
                 write,
                 &ClientMessage::AuthResponse { secret: secret.clone() },
@@ -462,11 +473,18 @@ pub async fn finish_auth_and_request(
                 .unwrap_or_else(|| format!("host-{}", plan.host_id.fmt_short()));
             let mut hosts = KnownHostsStore::load(config_dir)?;
             let actual_name = hosts.add_host_dedup(&plan.host_id, name, plan.relay_str());
+            if let Some(pk_b64) = host_ml_dsa_pub {
+                hosts.set_host_ml_dsa_pub(&plan.host_id, pk_b64.clone());
+            }
             hosts.save(config_dir)?;
+            let _ = std::fs::remove_file(config_dir.join(format!("pq-pin-{}.pub", plan.host_id)));
             print!("Saved as known host: {actual_name}\r\n");
             let _ = std::io::stdout().flush();
             if let Some(ticket) = grant.warren_ticket.as_deref() {
-                if let Err(e) = std::fs::write(config_dir.join("warren-ticket"), ticket) {
+                if let Err(e) = hop_core::config::write_secret_file(
+                    &config_dir.join("warren-ticket"),
+                    ticket,
+                ) {
                     tracing::debug!("could not persist warren ticket: {e}");
                 }
                 // The full grant, for `hop connect` to act on right after this

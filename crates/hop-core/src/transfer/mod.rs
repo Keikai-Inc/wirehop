@@ -1,8 +1,10 @@
 //! File transfer sessions (copy and sync).
 
 pub use hop_transfer::{delta, hashing};
+pub mod filter;
 pub mod helper;
 pub mod listing;
+pub mod options;
 pub mod negotiation;
 pub mod progress;
 pub mod receiver;
@@ -11,7 +13,7 @@ pub mod sender;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 
 use crate::proto::{
@@ -19,6 +21,7 @@ use crate::proto::{
     LIST_CHUNK_ENTRIES, MAX_CHUNK_SIZE, DEFAULT_ZSTD_LEVEL, TRANSFER_FEATURES_VERSION,
 };
 use negotiation::NegotiatedParams;
+use options::TransferOptions;
 use progress::{ProgressReporter, SilentProgress, TransferSummary};
 
 // ---------------------------------------------------------------------------
@@ -222,7 +225,8 @@ pub fn parse_path_spec(input: &str) -> PathSpec {
 /// Dispatches to the appropriate flow based on the transfer request's
 /// mode and direction.
 pub async fn host_transfer_session(
-    conn: Connection,
+    // Held for the session's lifetime; the streams belong to it.
+    _conn: Connection,
     mut send: SendStream,
     mut recv: RecvStream,
     request: TransferRequest,
@@ -267,86 +271,100 @@ pub async fn host_transfer_session(
         NegotiatedParams::legacy()
     };
 
+    // Features version >= 3: the client's transfer options come next.
+    let delete = request.delete_extraneous;
+    let dry_run = request.dry_run;
+    let recursive = matches!(request.mode, TransferMode::Copy { recursive: true });
+    let allow_delete = matches!(request.mode, TransferMode::Sync) && delete;
+
+    let params = if params.has_options_msg() {
+        let opts = match read_options(&mut recv).await.and_then(|mut opts| {
+            enforce_option_policy(sandbox, &opts, &base_path, &request)?;
+            // `host:dir/` names a directory, never a file to create.
+            if request.remote_path.ends_with('/') {
+                opts.dest_may_be_file = false;
+            }
+            opts.allow_delete = allow_delete;
+            Ok(opts)
+        }) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = proto::write_message(&mut send, &TransferMsg::Error(format!("{e:#}"))).await;
+                let _ = send.finish();
+                return Err(e);
+            }
+        };
+        params.with_options(opts)
+    } else if allow_delete {
+        let mut opts = (*params.opts).clone();
+        opts.allow_delete = true;
+        params.with_options(opts)
+    } else {
+        params
+    };
+
     // On unix with a bound username, file I/O for the transfer is delegated to a
     // privilege-separated helper process so it runs under the target user's
     // kernel-enforced permissions — spawned directly when we're root, or via the
     // privsep monitor (`SpawnHelper`) when we're the unprivileged worker, which
-    // can't switch to the bound user itself. The
-    // arm bodies below intentionally do NOT early-return on the helper
-    // path: we want helper errors to flow through the shared
-    // TransferMsg::Error write below so the client sees a real message
-    // instead of just a closed stream.
-    let result = match (&request.mode, &request.direction) {
-        (TransferMode::Copy { .. }, TransferDirection::Push) => {
-            // Client pushes files to us — we receive.
-            #[cfg(unix)]
-            let arm_result = if (crate::unix_user::is_running_as_root()
-                || crate::privsep::is_privsep_worker())
-                && let Some(user) = username
-            {
-                helper::proxy_via_helper(
-                    &mut send, &mut recv, &base_path, user, &params, "receive",
-                ).await
-            } else {
-                host_receive_files(&conn, &mut send, &mut recv, &base_path, &progress, &params).await
+    // can't switch to the bound user itself. The helper runs the very same
+    // `serve_*` flow below over its stdio. Helper errors are NOT early-returned:
+    // they flow through the shared TransferMsg::Error write below so the
+    // client sees a real message instead of just a closed stream.
+    #[cfg(unix)]
+    let helper_user = if crate::unix_user::is_running_as_root() || crate::privsep::is_privsep_worker() {
+        username
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let helper_user: Option<&str> = None;
+
+    let result = if let Some(_user) = helper_user {
+        #[cfg(unix)]
+        {
+            let mode = match (&request.mode, &request.direction) {
+                (TransferMode::Copy { .. }, TransferDirection::Push) => "receive",
+                (TransferMode::Copy { .. }, TransferDirection::Pull) => {
+                    if recursive { "send-recursive" } else { "send" }
+                }
+                (TransferMode::Sync, TransferDirection::Push) => {
+                    if delete { "sync-receive-delete" } else { "sync-receive" }
+                }
+                (TransferMode::Sync, TransferDirection::Pull) => {
+                    if delete { "sync-send-delete" } else { "sync-send" }
+                }
             };
-            #[cfg(not(unix))]
-            let arm_result = host_receive_files(&conn, &mut send, &mut recv, &base_path, &progress, &params).await;
-            arm_result
+            let mut extra = Vec::new();
+            if dry_run {
+                extra.push("--dry-run".to_string());
+            }
+            // The helper reads the options as the first message on its stdin.
+            let mut prelude = Vec::new();
+            if params.has_options_msg() {
+                proto::write_message(&mut prelude, &TransferMsg::Options(params.opts.to_wire()?)).await?;
+            }
+            helper::proxy_via_helper(
+                &mut send, &mut recv, &base_path, _user, &params, mode, &extra, &prelude,
+            )
+            .await
         }
-        (TransferMode::Copy { .. }, TransferDirection::Pull) => {
-            // Client pulls files from us — we send.
-            let recursive = matches!(request.mode, TransferMode::Copy { recursive: true });
-            #[cfg(unix)]
-            let arm_result = if (crate::unix_user::is_running_as_root()
-                || crate::privsep::is_privsep_worker())
-                && let Some(user) = username
-            {
-                let send_mode = if recursive { "send-recursive" } else { "send" };
-                helper::proxy_via_helper(
-                    &mut send, &mut recv, &base_path, user, &params, send_mode,
-                ).await
-            } else {
-                host_send_files(&mut send, &mut recv, &base_path, &request, &progress, &params).await
-            };
-            #[cfg(not(unix))]
-            let arm_result = host_send_files(&mut send, &mut recv, &base_path, &request, &progress, &params).await;
-            arm_result
-        }
-        (TransferMode::Sync, TransferDirection::Push) => {
-            // Client sync-pushes to us.
-            #[cfg(unix)]
-            let arm_result = if (crate::unix_user::is_running_as_root()
-                || crate::privsep::is_privsep_worker())
-                && let Some(user) = username
-            {
-                helper::proxy_via_helper(
-                    &mut send, &mut recv, &base_path, user, &params, "sync-receive",
-                ).await
-            } else {
-                host_sync_receive(&conn, &mut send, &mut recv, &base_path, &request, &progress, &params).await
-            };
-            #[cfg(not(unix))]
-            let arm_result = host_sync_receive(&conn, &mut send, &mut recv, &base_path, &request, &progress, &params).await;
-            arm_result
-        }
-        (TransferMode::Sync, TransferDirection::Pull) => {
-            // Client sync-pulls from us.
-            #[cfg(unix)]
-            let arm_result = if (crate::unix_user::is_running_as_root()
-                || crate::privsep::is_privsep_worker())
-                && let Some(user) = username
-            {
-                let mode = if request.delete_extraneous { "sync-send-delete" } else { "sync-send" };
-                helper::proxy_via_helper(
-                    &mut send, &mut recv, &base_path, user, &params, mode,
-                ).await
-            } else {
-                host_sync_send(&mut send, &mut recv, &base_path, &request, &progress, &params).await
-            };
-            #[cfg(not(unix))]
-            let arm_result = host_sync_send(&mut send, &mut recv, &base_path, &request, &progress, &params).await;
-            arm_result
+        #[cfg(not(unix))]
+        unreachable!()
+    } else {
+        match (&request.mode, &request.direction) {
+            (TransferMode::Copy { .. }, TransferDirection::Push) => {
+                serve_receive(&mut send, &mut recv, &base_path, &progress, &params).await
+            }
+            (TransferMode::Copy { .. }, TransferDirection::Pull) => {
+                serve_send(&mut send, &mut recv, &base_path, recursive, &progress, &params).await
+            }
+            (TransferMode::Sync, TransferDirection::Push) => {
+                serve_sync_receive(&mut send, &mut recv, &base_path, &progress, &params).await
+            }
+            (TransferMode::Sync, TransferDirection::Pull) => {
+                serve_sync_send(&mut send, &mut recv, &base_path, delete, dry_run, &progress, &params).await
+            }
         }
     };
 
@@ -372,118 +390,153 @@ pub async fn host_transfer_session(
     result
 }
 
-/// Host receives files pushed by the client (copy push).
-async fn host_receive_files(
-    _conn: &Connection,
-    send: &mut SendStream,
-    recv: &mut RecvStream,
-    dest: &Path,
-    progress: &dyn ProgressReporter,
-    params: &NegotiatedParams,
-) -> Result<()> {
-    receiver::receive_files(send, recv, dest, progress, params).await?;
-    proto::write_message(send, &TransferMsg::Done).await?;
-    Ok(())
-}
-
-/// Host sends files pulled by the client (copy pull).
-async fn host_send_files(
-    send: &mut SendStream,
-    recv: &mut RecvStream,
-    source: &Path,
-    request: &TransferRequest,
-    progress: &dyn ProgressReporter,
-    params: &NegotiatedParams,
-) -> Result<()> {
-    let recursive = matches!(request.mode, TransferMode::Copy { recursive: true });
-
-    let entries = if source.is_file() {
-        // Single file
-        let metadata = std::fs::metadata(source)?;
-        let file_name = source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        vec![FileEntry {
-            path: file_name,
-            size: metadata.len(),
-            mtime: metadata
-                .modified()
-                .unwrap_or(std::time::UNIX_EPOCH)
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            mode: listing::file_mode_from_metadata(&metadata),
-            is_dir: false,
-            is_symlink: false,
-            symlink_target: None,
-            content_hash: None,
-        }]
-    } else if source.is_dir() {
-        if !recursive {
-            bail!("source is a directory; use -r for recursive copy");
-        }
-        listing::walk_directory(source)?
-    } else {
-        bail!("source path does not exist: {}", source.display());
-    };
-
-    let base_dir = if source.is_file() {
-        source.parent().unwrap_or(source)
-    } else {
-        source
-    };
-
-    sender::send_files(send, base_dir, &entries, progress, params).await?;
-    // Read acks for non-directory entries
-    let ack_count = entries.iter().filter(|e| !e.is_dir || e.is_symlink).count()
-        + entries.iter().filter(|e| e.is_dir && !e.is_symlink).count();
-    let _errors = receiver::read_acks(recv, ack_count, None).await?;
-    proto::write_message(send, &TransferMsg::Done).await?;
-    Ok(())
-}
-
-/// Host receives sync-pushed files from the client.
-async fn host_sync_receive(
-    _conn: &Connection,
-    send: &mut SendStream,
-    recv: &mut RecvStream,
-    dest: &Path,
-    _request: &TransferRequest,
-    progress: &dyn ProgressReporter,
-    params: &NegotiatedParams,
-) -> Result<()> {
-    // 1. Walk our (destination) directory and send the listing to the client
-    let dest_entries = if dest.is_dir() {
-        listing::walk_directory(dest)?
-    } else {
-        Vec::new()
-    };
-    write_file_list(send, dest_entries, params.chunked_listing()).await?;
-
-    // 2. Client computes the plan and sends TransferPlan
-    let (files_to_send, files_to_delete, dry_run) = read_transfer_plan(recv).await?;
-
-    if dry_run {
-        // Dry run — nothing to transfer
-        proto::write_message(send, &TransferMsg::PlanAck { proceed: true }).await?;
-        proto::write_message(send, &TransferMsg::Done).await?;
-        return Ok(());
+/// Read the client's [`TransferMsg::Options`] (features version >= 3).
+pub async fn read_options(
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<TransferOptions> {
+    match proto::read_message::<TransferMsg>(recv).await? {
+        TransferMsg::Options(json) => TransferOptions::from_wire(&json),
+        TransferMsg::Error(e) => bail!("peer error: {e}"),
+        other => bail!("expected transfer Options, got: {other:?}"),
     }
+}
 
-    proto::write_message(send, &TransferMsg::PlanAck { proceed: true }).await?;
+/// Client side: send `opts` to the host when it understands them, and attach
+/// them to `params` for this side's own walking, planning and sending.
+/// Fails when the host is too old for an option that needs its help.
+pub async fn send_options(
+    send: &mut (impl tokio::io::AsyncWrite + Unpin),
+    params: NegotiatedParams,
+    opts: TransferOptions,
+    push: bool,
+) -> Result<NegotiatedParams> {
+    opts.validate()?;
+    let mut opts = opts;
+    if !params.has_options_msg() {
+        // An older host keeps its old behaviour of putting a single file
+        // inside the destination path.
+        opts.dest_may_be_file = false;
+    }
+    if params.has_options_msg() {
+        proto::write_message(send, &TransferMsg::Options(opts.to_wire()?)).await?;
+    } else if let Some(flag) = opts.needs_host_support(push) {
+        bail!(
+            "{flag} needs a newer hop on the host (it speaks transfer features v{}, this needs v3); upgrade hop there",
+            params.features_version
+        );
+    }
+    Ok(params.with_options(opts))
+}
 
-    // 3. Compute delta candidates on host side
-    // Delta candidates: files that exist locally, are in files_to_send, and both
-    // the local and source version are above DELTA_MIN_FILE_SIZE
-    let delta_candidates: std::collections::HashSet<String> = files_to_send
+/// The sandbox decides what a peer's options may do on this host.
+fn enforce_option_policy(
+    sandbox: &crate::sandbox::SandboxPolicy,
+    opts: &TransferOptions,
+    base_path: &Path,
+    request: &TransferRequest,
+) -> Result<()> {
+    let pull = matches!(request.direction, TransferDirection::Pull);
+    if pull && opts.writes_on_sender() && sandbox.read_only {
+        bail!(
+            "transfer denied: --remove-source-files deletes files, which this read-only sandbox does not permit ({})",
+            base_path.display()
+        );
+    }
+    if let Some(dir) = &opts.backup_dir {
+        let backup_path = Path::new(dir);
+        if backup_path.is_absolute() {
+            // An absolute --backup-dir must stay within the sandbox's allowed
+            // paths (and when no explicit sandbox paths are configured, must
+            // stay within base_path so a peer cannot write/delete outside the
+            // destination tree).
+            let within_base = base_path
+                .canonicalize()
+                .ok()
+                .zip(backup_path.canonicalize().ok())
+                .is_some_and(|(b, d)| d.starts_with(&b));
+            if !sandbox.path_in_scope(backup_path)
+                || (sandbox.allowed_paths.is_empty() && !within_base)
+            {
+                bail!(
+                    "transfer denied: --backup-dir {dir} is outside allowed destination paths"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A listing entry for one regular file sent by name.
+fn single_file_entry(path: &Path, metadata: &std::fs::Metadata) -> FileEntry {
+    FileEntry {
+        path: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+        size: metadata.len(),
+        mtime: metadata
+            .modified()
+            .unwrap_or(std::time::UNIX_EPOCH)
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        mode: listing::file_mode_from_metadata(metadata),
+        is_dir: false,
+        is_symlink: false,
+        symlink_target: None,
+        content_hash: None,
+    }
+}
+
+/// Drop regular files outside `--min-size` / `--max-size` (copy mode, which
+/// has no sync plan to apply them).
+fn apply_size_limits(entries: Vec<FileEntry>, opts: &TransferOptions) -> Vec<FileEntry> {
+    if opts.max_size.is_none() && opts.min_size.is_none() {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|e| {
+            e.is_dir
+                || e.is_symlink
+                || !(opts.max_size.is_some_and(|m| e.size > m) || opts.min_size.is_some_and(|m| e.size < m))
+        })
+        .collect()
+}
+
+/// `--remove-source-files`: delete the regular files in `sent` that the
+/// receiver confirmed. Directories and symlinks stay, like rsync. Returns how
+/// many were removed.
+fn remove_confirmed_sources(
+    base_dir: &Path,
+    sent: &[FileEntry],
+    confirmed: &std::collections::HashSet<String>,
+) -> usize {
+    let mut removed = 0;
+    for e in sent.iter().filter(|e| !e.is_dir && !e.is_symlink && confirmed.contains(&e.path)) {
+        let p = base_dir.join(&e.path);
+        match std::fs::remove_file(&p) {
+            Ok(()) => removed += 1,
+            Err(err) => tracing::warn!("--remove-source-files: cannot remove {}: {err}", p.display()),
+        }
+    }
+    removed
+}
+
+/// Which files in a sync plan the receiver handles with delta: present
+/// locally and large enough on both sides. Must agree with the sender's
+/// `SyncPlan::delta_candidates`.
+fn receiver_delta_candidates(
+    dest: &Path,
+    files_to_send: &[FileEntry],
+    opts: &TransferOptions,
+) -> std::collections::HashSet<String> {
+    if opts.whole_file {
+        return Default::default();
+    }
+    files_to_send
         .iter()
         .filter(|f| {
             !f.is_dir
                 && !f.is_symlink
                 && f.size >= proto::DELTA_MIN_FILE_SIZE
-                && dest.join(&f.path).exists()
                 && dest
                     .join(&f.path)
                     .metadata()
@@ -491,135 +544,245 @@ async fn host_sync_receive(
                     .unwrap_or(false)
         })
         .map(|f| f.path.clone())
-        .collect();
+        .collect()
+}
 
-    let _ = files_to_delete; // deletes come via DeletePath messages
+/// Copy push: when the client sent one file and the destination is not an
+/// existing directory, the file is written *as* the destination.
+fn resolve_copy_push_target(dest: &Path, params: &NegotiatedParams) -> (PathBuf, NegotiatedParams) {
+    if params.opts.dest_may_be_file
+        && !dest.is_dir()
+        && let (Some(parent), Some(name)) = (dest.parent(), dest.file_name())
+    {
+        let mut opts = (*params.opts).clone();
+        opts.rename_single_file = Some(name.to_string_lossy().to_string());
+        let mut p = params.clone();
+        p.opts = std::sync::Arc::new(opts);
+        return (parent.to_path_buf(), p);
+    }
+    (dest.to_path_buf(), params.clone())
+}
 
+async fn flush(send: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
+    tokio::io::AsyncWriteExt::flush(send).await?;
+    Ok(())
+}
+
+/// Serve a copy push: receive files into `dest`.
+pub async fn serve_receive(
+    send: &mut (impl tokio::io::AsyncWrite + Unpin),
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    dest: &Path,
+    progress: &dyn ProgressReporter,
+    params: &NegotiatedParams,
+) -> Result<()> {
+    let (dest, params) = resolve_copy_push_target(dest, params);
+    receiver::receive_files(send, recv, &dest, progress, &params).await?;
+    proto::write_message(send, &TransferMsg::Done).await?;
+    flush(send).await
+}
+
+/// Serve a copy pull: send `source` (a file, or a directory with `recursive`).
+pub async fn serve_send(
+    send: &mut (impl tokio::io::AsyncWrite + Unpin),
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    source: &Path,
+    recursive: bool,
+    progress: &dyn ProgressReporter,
+    params: &NegotiatedParams,
+) -> Result<()> {
+    // Explicit metadata() so the caller sees the real errno (ENOENT vs EACCES
+    // vs EPERM) instead of a misleading "does not exist".
+    let metadata = std::fs::metadata(source)
+        .with_context(|| format!("cannot access source path: {}", source.display()))?;
+    let (entries, base_dir) = if metadata.is_file() {
+        (vec![single_file_entry(source, &metadata)], source.parent().unwrap_or(source))
+    } else if metadata.is_dir() {
+        if !recursive {
+            bail!("source is a directory; use -r for recursive copy");
+        }
+        let entries = params.opts.walker(filter::Side::Sender)?.walk(source)?;
+        (apply_size_limits(entries, &params.opts), source)
+    } else {
+        bail!("source is not a regular file or directory: {}", source.display());
+    };
+
+    sender::send_files(send, base_dir, &entries, progress, params).await?;
+    flush(send).await?;
+    // One ack per entry sent (files + dirs + symlinks).
+    let tracker = progress::AckTracker::new(progress);
+    read_ack_count(recv, entries.len(), &tracker).await?;
+    if params.opts.remove_source_files {
+        remove_confirmed_sources(base_dir, &entries, &tracker.confirmed());
+    }
+    proto::write_message(send, &TransferMsg::Done).await?;
+    flush(send).await
+}
+
+/// Read `n` acks, reporting confirmations to `progress`.
+async fn read_ack_count(
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    n: usize,
+    progress: &dyn ProgressReporter,
+) -> Result<()> {
+    for _ in 0..n {
+        match proto::read_message::<TransferMsg>(recv).await? {
+            TransferMsg::FileAck { path, success: true, .. } => progress.file_confirmed(&path),
+            TransferMsg::FileAck { path, error, .. } => {
+                progress.file_error(&path, error.as_deref().unwrap_or("unknown error"))
+            }
+            TransferMsg::Error(e) => bail!("peer error: {e}"),
+            other => bail!("expected FileAck, got: {other:?}"),
+        }
+    }
+    Ok(())
+}
+
+/// Read acks until the peer's `Done` (or the stream closing), reporting
+/// confirmations to `progress`. Counting is not reliable here: during a
+/// delta send the sender's reader task already consumed some acks.
+async fn read_acks_until_peer_done(
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    progress: &dyn ProgressReporter,
+) -> Result<()> {
+    loop {
+        match proto::read_message::<TransferMsg>(recv).await {
+            Ok(TransferMsg::FileAck { path, success: true, .. }) => progress.file_confirmed(&path),
+            Ok(TransferMsg::FileAck { path, error, .. }) => {
+                progress.file_error(&path, error.as_deref().unwrap_or("unknown error"))
+            }
+            Ok(TransferMsg::Done) => return Ok(()),
+            Ok(TransferMsg::Error(e)) => bail!("peer error: {e}"),
+            Ok(other) => tracing::warn!("expected FileAck or Done, got: {other:?}"),
+            // The client may close right after its Done; nothing left to read.
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// Serve a sync push: list `dest`, take the client's plan, receive files.
+pub async fn serve_sync_receive(
+    send: &mut (impl tokio::io::AsyncWrite + Unpin),
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    dest: &Path,
+    progress: &dyn ProgressReporter,
+    params: &NegotiatedParams,
+) -> Result<()> {
+    // 1. Walk our (destination) directory and send the listing to the client.
+    // Receiver-side filtering hides excluded and protected paths, so the
+    // client never plans to delete them.
+    let dest_entries = if dest.is_dir() {
+        params.opts.walker(filter::Side::Receiver)?.walk(dest)?
+    } else {
+        Vec::new()
+    };
+    write_file_list(send, dest_entries, params.chunked_listing()).await?;
+    flush(send).await?;
+
+    // 2. Client computes the plan and sends TransferPlan
+    let (files_to_send, files_to_delete, dry_run) = read_transfer_plan(recv).await?;
+    if !files_to_delete.is_empty() && !params.opts.allow_delete {
+        bail!("transfer denied: client planned deletions without delete mode enabled");
+    }
+
+    proto::write_message(send, &TransferMsg::PlanAck { proceed: true }).await?;
+    if dry_run {
+        proto::write_message(send, &TransferMsg::Done).await?;
+        return flush(send).await;
+    }
+    flush(send).await?;
+
+    // 3. Receive (deletes come via DeletePath messages)
+    let delta_candidates = receiver_delta_candidates(dest, &files_to_send, &params.opts);
     if !delta_candidates.is_empty() {
-        // Delta-aware receiving
         receiver::receive_files_with_delta(
-            send,
-            recv,
-            dest,
-            &delta_candidates,
-            &files_to_send,
-            progress,
-            params,
+            send, recv, dest, &delta_candidates, &files_to_send, progress, params,
         )
         .await?;
     } else {
         receiver::receive_files(send, recv, dest, progress, params).await?;
     }
     proto::write_message(send, &TransferMsg::Done).await?;
-    Ok(())
+    flush(send).await
 }
 
-/// Host sends files for a sync-pull by the client.
-async fn host_sync_send(
-    send: &mut SendStream,
-    recv: &mut RecvStream,
+/// Serve a sync pull: take the client's listing, plan, send changed files.
+pub async fn serve_sync_send(
+    send: &mut (impl tokio::io::AsyncWrite + Unpin),
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
     source: &Path,
-    request: &TransferRequest,
+    delete: bool,
+    dry_run: bool,
     progress: &dyn ProgressReporter,
     params: &NegotiatedParams,
 ) -> Result<()> {
-    // 1. Read the client's local file list
-    tracing::debug!("host_sync_send: waiting for FileList from client...");
-    let client_entries = read_file_list(recv).await?;
-    tracing::debug!(
-        "host_sync_send: got FileList with {} entries",
-        client_entries.len()
-    );
+    let opts = &params.opts;
+    // 1. Read the client's local file list. Filter it again with the global
+    // rules in case the client did not.
+    let client_entries = opts
+        .walker(filter::Side::Receiver)?
+        .filter_listing(read_file_list(recv).await?);
 
-    // 2. Walk our source and compute the plan
-    let (source_entries, base_dir) = if source.is_dir() {
-        (listing::walk_directory(source)?, source.to_path_buf())
-    } else if source.is_file() {
-        let metadata = std::fs::metadata(source)?;
-        let file_name = source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let entry = FileEntry {
-            path: file_name,
-            size: metadata.len(),
-            mtime: metadata
-                .modified()
-                .unwrap_or(std::time::UNIX_EPOCH)
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            mode: listing::file_mode_from_metadata(&metadata),
-            is_dir: false,
-            is_symlink: false,
-            symlink_target: None,
-            content_hash: None,
-        };
-        (vec![entry], source.parent().unwrap_or(source).to_path_buf())
+    // 2. Walk our source and compute the plan.
+    let metadata = std::fs::metadata(source)
+        .with_context(|| format!("cannot access source path: {}", source.display()))?;
+    let (source_entries, base_dir) = if metadata.is_dir() {
+        (opts.walker(filter::Side::Sender)?.walk(source)?, source.to_path_buf())
+    } else if metadata.is_file() {
+        (vec![single_file_entry(source, &metadata)], source.parent().unwrap_or(source).to_path_buf())
     } else {
-        bail!("source path does not exist: {}", source.display());
+        bail!("source is not a regular file or directory: {}", source.display());
     };
-
-    let plan =
-        listing::compute_sync_plan(&source_entries, &client_entries, request.delete_extraneous);
+    let plan = listing::compute_sync_plan_with(&source_entries, &client_entries, delete, opts);
+    if plan.deletes_withheld > 0 {
+        tracing::warn!("--max-delete withheld {} deletion(s)", plan.deletes_withheld);
+    }
 
     // 3. Send the plan
     write_transfer_plan(
         send,
         plan.files_to_send.clone(),
         plan.files_to_delete.clone(),
-        request.dry_run,
+        dry_run,
         params.chunked_listing(),
     )
     .await?;
+    flush(send).await?;
 
     // 4. Wait for PlanAck
-    let ack_msg: TransferMsg = proto::read_message(recv).await?;
-    match ack_msg {
+    match proto::read_message::<TransferMsg>(recv).await? {
         TransferMsg::PlanAck { proceed: true } => {}
         TransferMsg::PlanAck { proceed: false } => {
             proto::write_message(send, &TransferMsg::Done).await?;
-            return Ok(());
+            return flush(send).await;
         }
         other => bail!("expected PlanAck, got: {other:?}"),
     }
-
-    if request.dry_run {
+    if dry_run {
         proto::write_message(send, &TransferMsg::Done).await?;
-        return Ok(());
+        return flush(send).await;
     }
 
     // 5. Send the files (with delta support if candidates exist)
-    let files_to_send: Vec<_> = plan.files_to_send;
-    let delta_set: std::collections::HashSet<String> =
-        plan.delta_candidates.into_iter().collect();
-
+    let tracker = progress::AckTracker::new(progress);
+    let delta_set: std::collections::HashSet<String> = plan.delta_candidates.iter().cloned().collect();
     if !delta_set.is_empty() {
-        sender::send_files_with_delta(
-            send, recv, &base_dir, &files_to_send, &delta_set, progress, params,
-        )
-        .await?;
+        sender::send_files_with_delta(send, recv, &base_dir, &plan.files_to_send, &delta_set, &tracker, params)
+            .await?;
     } else {
-        sender::send_files(send, &base_dir, &files_to_send, progress, params).await?;
+        sender::send_files(send, &base_dir, &plan.files_to_send, &tracker, params).await?;
     }
 
-    // 6. Send deletes
+    // 6. Send deletes, then Done
     sender::send_deletes(send, &plan.files_to_delete, progress).await?;
-
     proto::write_message(send, &TransferMsg::Done).await?;
+    flush(send).await?;
 
-    // 7. Read acks from client
-    let total_acks = files_to_send.len() + plan.files_to_delete.len();
-    let _errors = receiver::read_acks(recv, total_acks, None).await?;
-
-    // 8. Read client's Done
-    let done_msg: TransferMsg = proto::read_message(recv).await?;
-    match done_msg {
-        TransferMsg::Done => {}
-        other => tracing::warn!("expected Done from client, got: {other:?}"),
+    // 7. Read acks until the client's Done
+    read_acks_until_peer_done(recv, &tracker).await?;
+    if opts.remove_source_files {
+        remove_confirmed_sources(&base_dir, &plan.files_to_send, &tracker.confirmed());
     }
-
     Ok(())
 }
 
@@ -681,8 +844,9 @@ pub async fn client_push_copy(
             )
         } else if local_path.is_dir() {
             let is_contents_only = contents_only.get(i).copied().unwrap_or(false);
+            let walker = params.opts.walker(filter::Side::Sender)?;
             if is_contents_only {
-                (local_path.clone(), listing::walk_directory(local_path)?)
+                (local_path.clone(), apply_size_limits(walker.walk(local_path)?, &params.opts))
             } else {
                 let dir_name = local_path
                     .file_name()
@@ -690,7 +854,7 @@ pub async fn client_push_copy(
                     .to_string_lossy()
                     .to_string();
                 let parent = local_path.parent().unwrap_or(Path::new(".")).to_path_buf();
-                let mut entries = listing::walk_directory(local_path)?;
+                let mut entries = apply_size_limits(walker.walk(local_path)?, &params.opts);
                 for entry in &mut entries {
                     entry.path = format!("{dir_name}/{}", entry.path);
                 }
@@ -711,13 +875,14 @@ pub async fn client_push_copy(
     // data from stdin, QUIC flow control back-pressures the client → deadlock.
     const BATCH_SIZE: usize = 100;
 
+    let tracker = progress::AckTracker::new(progress);
     for (base_dir, entries) in &all_sends {
         for batch in entries.chunks(BATCH_SIZE) {
-            let bytes = sender::send_files(send, base_dir, batch, progress, params).await?;
+            let bytes = sender::send_files(send, base_dir, batch, &tracker, params).await?;
             summary.bytes_transferred += bytes;
 
             // Drain any pending acks (non-blocking) to prevent back-pressure
-            drain_pending_acks(recv, progress, &mut summary.errors).await;
+            drain_pending_acks(recv, &tracker, &mut summary.errors).await;
         }
     }
 
@@ -725,8 +890,15 @@ pub async fn client_push_copy(
     proto::write_message(send, &TransferMsg::Done).await?;
 
     // Read remaining acks + host's Done
-    let errors = receiver::read_acks_until_done(recv, Some(progress)).await?;
+    let errors = receiver::read_acks_until_done(recv, Some(&tracker)).await?;
     summary.errors.extend(errors);
+
+    if params.opts.remove_source_files {
+        let confirmed = tracker.confirmed();
+        for (base_dir, entries) in &all_sends {
+            summary.files_removed += remove_confirmed_sources(base_dir, entries, &confirmed) as u64;
+        }
+    }
 
     summary.elapsed = start.elapsed();
     Ok(summary)
@@ -801,15 +973,25 @@ pub async fn client_push_sync_negotiate(
     recv: &mut (impl tokio::io::AsyncRead + Unpin),
     local_dir: &Path,
     request: &TransferRequest,
-    chunked: bool,
+    params: &NegotiatedParams,
 ) -> Result<PushSyncNegotiation> {
-    // 1. Read the host's destination file listing
-    let remote_entries = read_file_list(recv).await?;
+    let chunked = params.chunked_listing();
+    let opts = &params.opts;
+    // 1. Read the host's destination file listing. A host that predates
+    // transfer options did not filter it, so apply the global rules here too
+    // (excluded and protected paths must never be planned for deletion).
+    let remote_entries = opts
+        .walker(filter::Side::Receiver)?
+        .filter_listing(read_file_list(recv).await?);
 
     // 2. Walk local directory and compute plan
-    let local_entries = listing::walk_directory(local_dir)?;
-    let plan =
-        listing::compute_sync_plan(&local_entries, &remote_entries, request.delete_extraneous);
+    let local_entries = opts.walker(filter::Side::Sender)?.walk(local_dir)?;
+    let plan = listing::compute_sync_plan_with(
+        &local_entries,
+        &remote_entries,
+        request.delete_extraneous,
+        opts,
+    );
 
     // 3. Send plan
     write_transfer_plan(
@@ -881,6 +1063,8 @@ pub async fn client_push_sync_transfer(
     let delta_set: std::collections::HashSet<String> =
         plan.delta_candidates.into_iter().collect();
 
+    let tracker = progress::AckTracker::new(progress);
+    let progress: &dyn ProgressReporter = &tracker;
     if !delta_set.is_empty() {
         // Delta-aware sync: sender reads BlockSignatures for delta candidates
         let (bytes, saved) = sender::send_files_with_delta(
@@ -916,7 +1100,13 @@ pub async fn client_push_sync_transfer(
 
     // 7. Read all acks + host's Done in one pass (pipelined)
     let errors = receiver::read_acks_until_done(recv, Some(progress)).await?;
-    summary.errors = errors;
+    summary.errors.extend(errors);
+
+    if params.opts.remove_source_files {
+        summary.files_removed =
+            remove_confirmed_sources(local_dir, &files_only, &tracker.confirmed()) as u64;
+    }
+    summary.deletes_withheld = plan.deletes_withheld as u64;
 
     summary.elapsed = start.elapsed();
     Ok(summary)
@@ -934,7 +1124,7 @@ pub async fn client_push_sync(
     params: &NegotiatedParams,
 ) -> Result<TransferSummary> {
     let negotiation =
-        client_push_sync_negotiate(send, recv, local_dir, request, params.chunked_listing()).await?;
+        client_push_sync_negotiate(send, recv, local_dir, request, params).await?;
     client_push_sync_transfer(send, recv, local_dir, request, negotiation, progress, params).await
 }
 
@@ -942,7 +1132,12 @@ pub async fn client_push_sync(
 pub struct SyncPlanResult {
     pub files_to_send: Vec<proto::FileEntry>,
     pub files_to_delete: Vec<String>,
+    /// This is a dry run (asked for by us, or flagged by the host).
     pub dry_run: bool,
+    /// The host itself marked the plan as a dry run. A host whose privsep
+    /// helper predates dry-run support marks it `false` even when asked, and
+    /// would transfer on a `proceed: true`.
+    pub host_dry_run: bool,
 }
 
 /// Client-side sync-pull phase 1: exchange file list and negotiate plan.
@@ -953,11 +1148,15 @@ pub async fn client_pull_sync_negotiate(
     send: &mut (impl tokio::io::AsyncWrite + Unpin),
     recv: &mut (impl tokio::io::AsyncRead + Unpin),
     local_dir: &Path,
-    chunked: bool,
+    dry_run: bool,
+    params: &NegotiatedParams,
 ) -> Result<SyncPlanResult> {
-    // 1. Walk local directory and send listing to host
+    let chunked = params.chunked_listing();
+    // 1. Walk local directory and send listing to host. Receiver-side rules
+    // hide excluded and protected local paths, so the host never plans to
+    // delete them.
     let local_entries = if local_dir.is_dir() {
-        listing::walk_directory(local_dir)?
+        params.opts.walker(filter::Side::Receiver)?.walk(local_dir)?
     } else {
         Vec::new()
     };
@@ -966,17 +1165,18 @@ pub async fn client_pull_sync_negotiate(
 
     // 2. Read the host's TransferPlan
     tracing::debug!("sync: waiting for TransferPlan from host...");
-    let (files_to_send, files_to_delete, dry_run) = read_transfer_plan(recv).await?;
+    let (files_to_send, files_to_delete, host_dry_run) = read_transfer_plan(recv).await?;
     tracing::debug!(
         "sync: got TransferPlan: {} to send, {} to delete, dry_run={}",
         files_to_send.len(),
         files_to_delete.len(),
-        dry_run
+        host_dry_run
     );
     Ok(SyncPlanResult {
         files_to_send,
         files_to_delete,
-        dry_run,
+        dry_run: dry_run || host_dry_run,
+        host_dry_run,
     })
 }
 
@@ -995,7 +1195,10 @@ pub async fn client_pull_sync_transfer(
     let mut summary = TransferSummary::default();
 
     if plan.dry_run {
-        proto::write_message(send, &TransferMsg::PlanAck { proceed: true }).await?;
+        // `proceed: false` makes a host that ignored the dry-run flag stop
+        // instead of sending files; a host that honoured it expects `true`.
+        // Both answer with Done.
+        proto::write_message(send, &TransferMsg::PlanAck { proceed: plan.host_dry_run }).await?;
         for entry in &plan.files_to_send {
             if entry.is_dir {
                 summary.dirs_created += 1;
@@ -1011,7 +1214,8 @@ pub async fn client_pull_sync_transfer(
             TransferMsg::Done => {}
             other => tracing::warn!("expected Done from host, got: {other:?}"),
         }
-        proto::write_message(send, &TransferMsg::Done).await?;
+        // Best-effort: the host may already have closed after its Done.
+        let _ = proto::write_message(send, &TransferMsg::Done).await;
         summary.elapsed = start.elapsed();
         return Ok(summary);
     }
@@ -1021,22 +1225,7 @@ pub async fn client_pull_sync_transfer(
     proto::write_message(send, &TransferMsg::PlanAck { proceed: true }).await?;
 
     // Compute delta candidates on client side and receive files
-    let delta_candidates: std::collections::HashSet<String> = plan
-        .files_to_send
-        .iter()
-        .filter(|f| {
-            !f.is_dir
-                && !f.is_symlink
-                && f.size >= proto::DELTA_MIN_FILE_SIZE
-                && local_dir.join(&f.path).exists()
-                && local_dir
-                    .join(&f.path)
-                    .metadata()
-                    .map(|m| m.len() >= proto::DELTA_MIN_FILE_SIZE)
-                    .unwrap_or(false)
-        })
-        .map(|f| f.path.clone())
-        .collect();
+    let delta_candidates = receiver_delta_candidates(local_dir, &plan.files_to_send, &params.opts);
 
     // Count files/dirs from the plan before receiving
     for entry in &plan.files_to_send {
@@ -1049,6 +1238,15 @@ pub async fn client_pull_sync_transfer(
     summary.files_deleted = plan.files_to_delete.len() as u64;
 
     tracing::debug!("sync: {} delta candidates, receiving files...", delta_candidates.len());
+    // Client-side pull sync only honors DeletePath when the approved plan
+    // actually scheduled deletions.
+    let recv_params = if !plan.files_to_delete.is_empty() {
+        let mut opts = (*params.opts).clone();
+        opts.allow_delete = true;
+        params.clone().with_options(opts)
+    } else {
+        params.clone()
+    };
     if !delta_candidates.is_empty() {
         let (bytes, saved) = receiver::receive_files_with_delta(
             send,
@@ -1057,13 +1255,13 @@ pub async fn client_pull_sync_transfer(
             &delta_candidates,
             &plan.files_to_send,
             progress,
-            params,
+            &recv_params,
         )
         .await?;
         summary.bytes_transferred = bytes;
         summary.bytes_saved = saved;
     } else {
-        let bytes = receiver::receive_files(send, recv, local_dir, progress, params).await?;
+        let bytes = receiver::receive_files(send, recv, local_dir, progress, &recv_params).await?;
         summary.bytes_transferred = bytes;
     }
     tracing::debug!("sync: receive complete, sending client Done");
@@ -1557,67 +1755,14 @@ mod tests {
         }
     }
 
-    /// Host side of a sync-push, without a real `Connection` (the production
-    /// `host_sync_receive` takes one only for an unused parameter). Mirrors its
-    /// non-delta and delta branches so tests can drive a full sync roundtrip
-    /// over in-memory duplex streams.
+    /// Host side of a sync-push: the production flow, over in-memory streams.
     async fn host_sync_receive_no_conn(
         send: &mut (impl tokio::io::AsyncWrite + Unpin),
         recv: &mut (impl tokio::io::AsyncRead + Unpin),
         dest: &Path,
         params: &NegotiatedParams,
     ) {
-        let progress = progress::SilentProgress;
-
-        let dest_entries = if dest.is_dir() {
-            listing::walk_directory(dest).unwrap()
-        } else {
-            Vec::new()
-        };
-        write_file_list(send, dest_entries, params.chunked_listing())
-            .await
-            .unwrap();
-
-        let (files_to_send, _files_to_delete, dry_run) = read_transfer_plan(recv).await.unwrap();
-        assert!(!dry_run, "test does not exercise dry-run");
-        proto::write_message(send, &TransferMsg::PlanAck { proceed: true })
-            .await
-            .unwrap();
-
-        let delta_candidates: std::collections::HashSet<String> = files_to_send
-            .iter()
-            .filter(|f| {
-                !f.is_dir
-                    && !f.is_symlink
-                    && f.size >= proto::DELTA_MIN_FILE_SIZE
-                    && dest.join(&f.path).exists()
-                    && dest
-                        .join(&f.path)
-                        .metadata()
-                        .map(|m| m.len() >= proto::DELTA_MIN_FILE_SIZE)
-                        .unwrap_or(false)
-            })
-            .map(|f| f.path.clone())
-            .collect();
-
-        if delta_candidates.is_empty() {
-            receiver::receive_files(send, recv, dest, &progress, params)
-                .await
-                .unwrap();
-        } else {
-            receiver::receive_files_with_delta(
-                send,
-                recv,
-                dest,
-                &delta_candidates,
-                &files_to_send,
-                &progress,
-                params,
-            )
-            .await
-            .unwrap();
-        }
-        proto::write_message(send, &TransferMsg::Done).await.unwrap();
+        serve_sync_receive(send, recv, dest, &progress::SilentProgress, params).await.unwrap();
     }
 
     /// Run a full sync-push roundtrip over a deliberately small duplex so the
@@ -1834,5 +1979,311 @@ mod tests {
             PathSpec::Remote { path, .. } => assert!(!path.ends_with('/'), "no trailing slash"),
             _ => panic!("expected Remote"),
         }
+    }
+
+    // ---- transfer options ------------------------------------------------
+
+    fn opts_params(o: options::TransferOptions) -> NegotiatedParams {
+        NegotiatedParams::legacy().with_options(o)
+    }
+
+    fn tree(root: &Path) -> Vec<String> {
+        let mut v = Vec::new();
+        collect_paths_recursive(root, root, &mut v);
+        v.sort();
+        v
+    }
+
+    async fn sync_push_with(src: &Path, dst: &Path, delete: bool, mut o: options::TransferOptions) -> TransferSummary {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let (mut sr, mut sw) = tokio::io::split(server);
+        o.allow_delete = delete;
+        let params = opts_params(o);
+        let request = TransferRequest {
+            mode: TransferMode::Sync,
+            direction: TransferDirection::Push,
+            remote_path: String::new(),
+            delete_extraneous: delete,
+            dry_run: false,
+        };
+        let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
+        let pc = params.clone();
+        let push = tokio::spawn(async move {
+            client_push_sync(&mut cw, &mut cr, &src, &request, &progress::SilentProgress, &pc).await.unwrap()
+        });
+        let host = tokio::spawn(async move {
+            serve_sync_receive(&mut sw, &mut sr, &dst, &progress::SilentProgress, &params).await.unwrap();
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let s = push.await.unwrap();
+            host.await.unwrap();
+            s
+        })
+        .await
+        .expect("timed out")
+    }
+
+    async fn sync_pull_with(
+        src: &Path,
+        dst: &Path,
+        delete: bool,
+        dry_run: bool,
+        o: options::TransferOptions,
+    ) -> TransferSummary {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let (mut sr, mut sw) = tokio::io::split(server);
+        let params = opts_params(o);
+        let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
+        let pc = params.clone();
+        let pull = tokio::spawn(async move {
+            let p = &progress::SilentProgress;
+            let plan = client_pull_sync_negotiate(&mut cw, &mut cr, &dst, dry_run, &pc).await.unwrap();
+            client_pull_sync_transfer(&mut cw, &mut cr, &dst, plan, p, &pc).await.unwrap()
+        });
+        let host = tokio::spawn(async move {
+            serve_sync_send(&mut sw, &mut sr, &src, delete, dry_run, &progress::SilentProgress, &params)
+                .await
+                .unwrap();
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let s = pull.await.unwrap();
+            host.await.unwrap();
+            s
+        })
+        .await
+        .expect("timed out")
+    }
+
+    fn project(root: &Path) {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("target/debug/hop"), "binary").unwrap();
+        std::fs::write(root.join("notes.log"), "log").unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_push_excludes_and_protects_excluded_on_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        project(&src);
+        std::fs::create_dir_all(dst.join("target")).unwrap();
+        std::fs::write(dst.join("target/keep-me"), "remote build").unwrap();
+        std::fs::write(dst.join("stale.txt"), "gone").unwrap();
+        let o = options::TransferOptions {
+            filters: vec!["- target/".into(), "- *.log".into()],
+            ..Default::default()
+        };
+        sync_push_with(&src, &dst, true, o).await;
+        assert_eq!(tree(&dst), vec!["src", "src/main.rs", "target", "target/keep-me"]);
+    }
+
+    #[tokio::test]
+    async fn sync_push_delete_excluded_removes_excluded_on_dest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        project(&src);
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("old.log"), "x").unwrap();
+        let o = options::TransferOptions {
+            filters: vec!["- target/".into(), "- *.log".into()],
+            delete_excluded: true,
+            ..Default::default()
+        };
+        sync_push_with(&src, &dst, true, o).await;
+        assert_eq!(tree(&dst), vec!["src", "src/main.rs"]);
+    }
+
+    #[tokio::test]
+    async fn sync_pull_applies_host_side_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        project(&src);
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("local.log"), "mine").unwrap();
+        let o = options::TransferOptions {
+            filters: vec!["- target/".into(), "- *.log".into()],
+            ..Default::default()
+        };
+        sync_pull_with(&src, &dst, true, false, o).await;
+        // local.log is excluded, so it is protected from --delete.
+        assert_eq!(tree(&dst), vec!["local.log", "src", "src/main.rs"]);
+    }
+
+    #[tokio::test]
+    async fn sync_pull_dry_run_transfers_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        project(&src);
+        std::fs::create_dir_all(&dst).unwrap();
+        let s = sync_pull_with(&src, &dst, false, true, Default::default()).await;
+        assert!(s.files_transferred > 0, "dry run still reports the plan");
+        assert!(tree(&dst).is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_backup_keeps_replaced_and_deleted_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), "new").unwrap();
+        std::fs::write(dst.join("a.txt"), "old!").unwrap();
+        std::fs::write(dst.join("b.txt"), "doomed").unwrap();
+        let o = options::TransferOptions { backup: true, backup_dir: Some("bak".into()), ..Default::default() };
+        sync_push_with(&src, &dst, true, o).await;
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(dst.join("bak/a.txt")).unwrap(), "old!");
+        assert_eq!(std::fs::read_to_string(dst.join("bak/b.txt")).unwrap(), "doomed");
+        assert!(!dst.join("b.txt").exists());
+        // A second run must not delete the in-tree backup dir.
+        let o = options::TransferOptions { backup: true, backup_dir: Some("bak".into()), ..Default::default() };
+        sync_push_with(&src, &dst, true, o).await;
+        assert!(dst.join("bak/a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn sync_push_remove_source_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        std::fs::create_dir_all(src.join("d")).unwrap();
+        std::fs::write(src.join("d/f.txt"), "x").unwrap();
+        let o = options::TransferOptions { remove_source_files: true, ..Default::default() };
+        let s = sync_push_with(&src, &dst, false, o).await;
+        assert_eq!(s.files_removed, 1);
+        assert!(dst.join("d/f.txt").exists());
+        assert!(!src.join("d/f.txt").exists());
+        assert!(src.join("d").is_dir(), "directories are kept");
+    }
+
+    #[tokio::test]
+    async fn sync_pull_remove_source_files_on_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("f.txt"), "x").unwrap();
+        let o = options::TransferOptions { remove_source_files: true, ..Default::default() };
+        sync_pull_with(&src, &dst, false, false, o).await;
+        assert!(dst.join("f.txt").exists());
+        assert!(!src.join("f.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn sync_pull_delta_with_remove_source_files_finishes() {
+        // Delta pull: the sender's reader consumes acks mid-send; the host
+        // must still finish and see every confirmation.
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let big = (proto::DELTA_MIN_FILE_SIZE as usize) + 1000;
+        std::fs::write(dst.join("big.bin"), vec![b'a'; big]).unwrap();
+        let mut v = vec![b'a'; big];
+        v[10] = b'b';
+        std::fs::write(src.join("big.bin"), &v).unwrap();
+        std::fs::write(src.join("small.txt"), "s").unwrap();
+        let o = options::TransferOptions { remove_source_files: true, ..Default::default() };
+        sync_pull_with(&src, &dst, false, false, o).await;
+        assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), v);
+        assert!(!src.join("big.bin").exists());
+        assert!(!src.join("small.txt").exists());
+    }
+
+    async fn copy_push_with(paths: &[PathBuf], dest: &Path, o: options::TransferOptions) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let (mut sr, mut sw) = tokio::io::split(server);
+        let params = opts_params(o);
+        let paths = paths.to_vec();
+        let co = vec![false; paths.len()];
+        let pc = params.clone();
+        let push = tokio::spawn(async move {
+            client_push_copy(&mut cw, &mut cr, &paths, &co, &progress::SilentProgress, &pc).await.unwrap();
+        });
+        let dest = dest.to_path_buf();
+        let host = tokio::spawn(async move {
+            serve_receive(&mut sw, &mut sr, &dest, &progress::SilentProgress, &params).await.unwrap();
+        });
+        push.await.unwrap();
+        host.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_push_single_file_to_new_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, "hi").unwrap();
+        let dst = tmp.path().join("out");
+        std::fs::create_dir_all(&dst).unwrap();
+        let o = options::TransferOptions { dest_may_be_file: true, ..Default::default() };
+        copy_push_with(std::slice::from_ref(&f), &dst.join("renamed.txt"), o.clone()).await;
+        assert_eq!(std::fs::read_to_string(dst.join("renamed.txt")).unwrap(), "hi");
+        // An existing directory still receives the file inside it.
+        copy_push_with(std::slice::from_ref(&f), &dst, o).await;
+        assert!(dst.join("a.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn copy_push_recursive_honours_excludes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("proj");
+        project(&src);
+        let dst = tmp.path().join("dst");
+        let o = options::TransferOptions { filters: vec!["- target/".into()], ..Default::default() };
+        copy_push_with(&[src], &dst, o).await;
+        assert_eq!(tree(&dst), vec!["proj", "proj/notes.log", "proj/src", "proj/src/main.rs"]);
+    }
+
+    #[tokio::test]
+    async fn copy_pull_glob_filters_select_top_level_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("logs");
+        std::fs::create_dir_all(src.join("old.log.d")).unwrap();
+        std::fs::write(src.join("a.log"), "a").unwrap();
+        std::fs::write(src.join("b.txt"), "b").unwrap();
+        std::fs::write(src.join("old.log.d/x"), "x").unwrap();
+        let dst = tmp.path().join("dst");
+        let o = options::TransferOptions {
+            filters: vec!["- /*/".into(), "+ /*.log".into(), "- *".into()],
+            ..Default::default()
+        };
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let (mut sr, mut sw) = tokio::io::split(server);
+        let params = opts_params(o);
+        let pc = params.clone();
+        let d = dst.clone();
+        let pull = tokio::spawn(async move {
+            client_pull_copy(&mut cw, &mut cr, &d, &progress::SilentProgress, &pc).await.unwrap();
+        });
+        let host = tokio::spawn(async move {
+            serve_send(&mut sw, &mut sr, &src, true, &progress::SilentProgress, &params).await.unwrap();
+        });
+        pull.await.unwrap();
+        host.await.unwrap();
+        assert_eq!(tree(&dst), vec!["a.log"]);
+    }
+
+    #[tokio::test]
+    async fn options_message_roundtrip_and_old_host_refusal() {
+        let mut buf = Vec::new();
+        let p = NegotiatedParams::from_negotiated(None, 65536, None, proto::TRANSFER_FEATURES_VERSION);
+        let o = options::TransferOptions { filters: vec!["- *.o".into()], ..Default::default() };
+        let p = send_options(&mut buf, p, o.clone(), false).await.unwrap();
+        assert_eq!(*p.opts, o);
+        let got = read_options(&mut buf.as_slice()).await.unwrap();
+        assert_eq!(got, o);
+
+        // A v2 host cannot do pull-side filtering: refuse rather than ignore.
+        let old = NegotiatedParams::from_negotiated(None, 65536, None, 2);
+        let mut sink = Vec::new();
+        let err = send_options(&mut sink, old.clone(), o.clone(), false).await.unwrap_err();
+        assert!(format!("{err:#}").contains("upgrade hop"));
+        assert!(sink.is_empty(), "nothing is sent to an old host");
+        // ...but push-side filtering runs on the client, so it still works.
+        assert!(send_options(&mut sink, old, o, true).await.is_ok());
+        assert!(sink.is_empty());
     }
 }

@@ -14,7 +14,12 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use ed25519_dalek::{Signature, SignatureError};
+// `iroh::Signature` is a newtype wrapper around `ed25519_dalek::Signature` with a
+// hand-written, wire-stable `serialize_tuple` serde impl (the same impl every other
+// iroh crate uses for handshake / discovery payloads). Embedding it inside
+// `EntrySignature` — rather than the raw dalek type — keeps the on-wire
+// `SignedEntry` format independent of upstream `ed25519` serde changes.
+use iroh::{KeyParsingError, Signature, SignatureError};
 use iroh_blobs::Hash;
 use n0_future::{
     time::{Duration, SystemTime},
@@ -34,35 +39,31 @@ use crate::{
 /// Can be serialized to bytes with [serde] to transfer between peers.
 pub type ProtocolMessage = crate::ranger::Message<SignedEntry>;
 
-/// Byte representation of a `PeerId` from `iroh-net`.
-// TODO: PeerId is in iroh-net which iroh-docs doesn't depend on. Add iroh-base crate with `PeerId`.
+/// Byte representation of an iroh `EndpointId`.
+// TODO: Consider `iroh::EndpointId` instead of raw bytes (`iroh` re-exports it from `iroh-base`).
 pub type PeerIdBytes = [u8; 32];
 
 /// Max time in the future from our wall clock time that we accept entries for.
-/// Value is 10 minutes, in MICROSECONDS — the unit of entry timestamps and of
-/// `system_time_now`.
-///
-/// hop patch: upstream computes this with `as_millis`, which in microseconds
-/// is 0.6 s. Any peer whose clock ran more than 0.6 s ahead then had its
-/// gossiped entries silently dropped, arriving only on a later full sync.
+/// Value is 10 minutes.
 pub const MAX_TIMESTAMP_FUTURE_SHIFT: u64 = 10 * 60 * Duration::from_secs(1).as_micros() as u64;
 
-/// hop patch: entries refused for a timestamp beyond [`MAX_TIMESTAMP_FUTURE_SHIFT`]
-/// (this node's clock is behind, or the author's is ahead), the largest lead
-/// seen (µs), and this node's clock (µs) at the latest refusal. A wrong clock
-/// otherwise stops sync without a word; hop reports these in its health.
-pub static REJECTED_TOO_FAR_IN_FUTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// See [`REJECTED_TOO_FAR_IN_FUTURE`].
-pub static REJECTED_MAX_LEAD_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// See [`REJECTED_TOO_FAR_IN_FUTURE`].
-pub static REJECTED_LAST_AT_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Count of remote entries refused because their timestamp was more than
+/// [`MAX_TIMESTAMP_FUTURE_SHIFT`] ahead of this node's wall clock (WireHop patch).
+pub static REJECTED_TOO_FAR_IN_FUTURE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Maximum observed lead (in microseconds) among refused future entries (WireHop patch).
+pub static REJECTED_MAX_LEAD_MICROS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Local wall-clock timestamp (in microseconds) of the most recent future refusal (WireHop patch).
+pub static REJECTED_LAST_AT_MICROS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Callback that may be set on a replica to determine the availability status for a content hash.
 pub type ContentStatusCallback =
     Arc<dyn Fn(Hash) -> n0_future::boxed::BoxFuture<ContentStatus> + Send + Sync + 'static>;
 
 /// Event emitted by sync when entries are added.
-#[derive(Debug, Clone)]
+#[derive(derive_more::Debug, Clone)]
 pub enum Event {
     /// A local entry has been added.
     LocalInsert {
@@ -78,6 +79,8 @@ pub enum Event {
         /// Inserted entry.
         entry: SignedEntry,
         /// Peer that provided the inserted entry.
+        /// Debug matches [`iroh::PublicKey::fmt_short`] (first 5 bytes, lower hex).
+        #[debug("{}", hex::encode(&from[..5]))]
         from: PeerIdBytes,
         /// Whether download policies require the content to be downloaded.
         should_download: bool,
@@ -87,13 +90,15 @@ pub enum Event {
 }
 
 /// Whether an entry was inserted locally or by a remote peer.
-#[derive(Debug, Clone)]
+#[derive(derive_more::Debug, Clone)]
 pub enum InsertOrigin {
     /// The entry was inserted locally.
     Local,
     /// The entry was received from the remote node identified by [`PeerIdBytes`].
     Sync {
         /// The peer from which we received this entry.
+        /// Debug matches [`iroh::PublicKey::fmt_short`] (first 5 bytes, lower hex).
+        #[debug("{}", hex::encode(&from[..5]))]
         from: PeerIdBytes,
         /// Whether the peer claims to have the content blob for this entry.
         remote_content_status: ContentStatus,
@@ -677,6 +682,17 @@ pub enum InsertError {
     Closed,
 }
 
+/// Reason why verifying a [`SignedEntry`] failed.
+#[derive(thiserror::Error, Debug)]
+pub enum SignedEntryVerifyError {
+    /// One of the entry's public key bytes is not a valid ed25519 curve point.
+    #[error(transparent)]
+    KeyParsing(#[from] KeyParsingError),
+    /// One of the entry's signatures failed verification against the recovered key.
+    #[error(transparent)]
+    Signature(#[from] SignatureError),
+}
+
 /// Reason why entry validation failed
 #[derive(thiserror::Error, Debug)]
 pub enum ValidationFailure {
@@ -757,12 +773,16 @@ impl SignedEntry {
     }
 
     /// Verify the signatures on this entry.
-    pub fn verify<S: store::PublicKeyStore>(&self, store: &S) -> Result<(), SignatureError> {
+    pub fn verify<S: store::PublicKeyStore>(
+        &self,
+        store: &S,
+    ) -> Result<(), SignedEntryVerifyError> {
         self.signature.verify(
             &self.entry,
             &self.entry.namespace().public_key(store)?,
             &self.entry.author().public_key(store)?,
-        )
+        )?;
+        Ok(())
     }
 
     /// Get the signature.
@@ -857,8 +877,8 @@ impl EntrySignature {
         // TODO: this should probably include a namespace prefix
         // namespace in the cryptographic sense.
         let bytes = entry.to_vec();
-        let namespace_signature = namespace.sign(&bytes);
-        let author_signature = author.sign(&bytes);
+        let namespace_signature = Signature::from_bytes(&namespace.sign(&bytes).to_bytes());
+        let author_signature = Signature::from_bytes(&author.sign(&bytes).to_bytes());
 
         EntrySignature {
             author_signature,
@@ -1569,7 +1589,7 @@ mod tests {
     }
 
     async fn test_timestamps(mut store: Store) -> Result<()> {
-        let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(1);
+        let mut rng = rand::rngs::ChaCha12Rng::seed_from_u64(1);
         let namespace = NamespaceSecret::new(&mut rng);
         let _replica = store.new_replica(namespace.clone())?;
         let author = store.new_author(&mut rng)?;
@@ -1795,6 +1815,32 @@ mod tests {
         assert_eq!(
             get_entry(&mut store, namespace.id(), author.id(), key)?,
             entry2
+        );
+        store.flush()?;
+        Ok(())
+    }
+
+    /// Regression: `MAX_TIMESTAMP_FUTURE_SHIFT` must be on the same unit scale as
+    /// `system_time_now()` (Unix epoch **microseconds**). A millisecond-scaled constant
+    /// only allows ~0.6s of future slack and would reject this insert.
+    #[tokio::test]
+    async fn test_future_timestamp_accepts_one_second_skew() -> Result<()> {
+        let mut rng = rand::rng();
+        let mut store = store::Store::memory();
+        let author = Author::new(&mut rng);
+        let namespace = NamespaceSecret::new(&mut rng);
+        let mut replica = store.new_replica(namespace.clone())?;
+        let key = b"skew";
+        let skew_micros: u64 = Duration::from_secs(1).as_micros() as u64;
+        let now = system_time_now();
+        let record = Record::from_data(b"ahead", now + skew_micros);
+        let entry = SignedEntry::from_parts(&namespace, &author, key, record);
+        replica
+            .insert_entry(entry.clone(), InsertOrigin::Local)
+            .await?;
+        assert_eq!(
+            get_entry(&mut store, namespace.id(), author.id(), key)?,
+            entry
         );
         store.flush()?;
         Ok(())
@@ -2152,7 +2198,7 @@ mod tests {
 
     #[allow(clippy::redundant_pattern_matching)]
     async fn test_replica_capability(mut store: Store) -> Result<()> {
-        let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(1);
+        let mut rng = rand::rngs::ChaCha12Rng::seed_from_u64(1);
         let author = store.new_author(&mut rng)?;
         let namespace = NamespaceSecret::new(&mut rng);
 
@@ -2201,7 +2247,7 @@ mod tests {
 
     async fn test_actor_capability(store: Store) -> Result<()> {
         // test with actor
-        let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(1);
+        let mut rng = rand::rngs::ChaCha12Rng::seed_from_u64(1);
         let author = Author::new(&mut rng);
         let handle = SyncHandle::spawn(store, None, "test".into());
         let author = handle.import_author(author).await?;
@@ -2251,7 +2297,7 @@ mod tests {
     /// (too old) by the time they are actually inserted in the store.
     #[tokio::test]
     async fn test_replica_no_wrong_remote_insert_events() -> Result<()> {
-        let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(1);
+        let mut rng = rand::rngs::ChaCha12Rng::seed_from_u64(1);
         let mut store1 = store::Store::memory();
         let mut store2 = store::Store::memory();
         let peer1 = [1u8; 32];
@@ -2326,7 +2372,7 @@ mod tests {
     }
 
     async fn test_replica_queries(mut store: Store) -> Result<()> {
-        let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(1);
+        let mut rng = rand::rngs::ChaCha12Rng::seed_from_u64(1);
         let namespace = NamespaceSecret::new(&mut rng);
         let namespace_id = namespace.id();
 
@@ -2513,7 +2559,7 @@ mod tests {
     }
 
     fn test_dl_policies(store: &mut Store) -> Result<()> {
-        let mut rng = rand_chacha::ChaCha12Rng::seed_from_u64(1);
+        let mut rng = rand::rngs::ChaCha12Rng::seed_from_u64(1);
         let namespace = NamespaceSecret::new(&mut rng);
         let id = namespace.id();
 
@@ -2612,5 +2658,46 @@ mod tests {
             store.get_exact(*namespace, author.id(), el, false)?;
         }
         Ok(())
+    }
+
+    /// Snapshot of the `SignedEntry` postcard wire format used by doc sync.
+    #[test]
+    fn test_signed_entry_postcard_snapshot() {
+        let author = Author::from_bytes(&[0xa1; 32]);
+        let namespace = NamespaceSecret::from_bytes(&[0xb2; 32]);
+        let record = Record::new(Hash::EMPTY, 0, 1_700_000_000_000_000u64);
+        let id = RecordIdentifier::new(namespace.id(), author.id(), b"wire-format-test");
+        let signed = SignedEntry::from_entry(Entry::new(id, record), &namespace, &author);
+
+        let bytes = postcard::to_stdvec(&signed).unwrap();
+        assert_eq!(
+            hex::encode(&bytes),
+            "4b523f1b6d9b00a4779fc9f8f105a9e36f062ceb7d511b632905782042ad30acb6dd07bfced4ecd5f3aa58321e8ace63f48f988ed8461bfdcd8b0e902187a10e228ddc6998329b7faa64875fe80da36406ea8d87e3e57bb048323e9cb66c0b343b60c4e709fb978b878e37d0c362edfc06c8cdc774c8b29d94e48eaa06cca60f5055154f42065ea5a1bea05463826be2684eb92df92c100027aabaae57ca554207bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5776972652d666f726d61742d7465737400af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f32628080f9c0c1c48203",
+        );
+
+        let decoded: SignedEntry = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, signed);
+    }
+
+    /// Snapshot of the `Author` postcard format.
+    #[test]
+    fn test_author_postcard_snapshot() {
+        let author = Author::from_bytes(&[0xa1; 32]);
+        let bytes = postcard::to_stdvec(&author).unwrap();
+        assert_eq!(
+            hex::encode(&bytes),
+            "20a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        );
+    }
+
+    /// Snapshot of the `NamespaceSecret` postcard format.
+    #[test]
+    fn test_namespace_secret_postcard_snapshot() {
+        let namespace = NamespaceSecret::from_bytes(&[0xb2; 32]);
+        let bytes = postcard::to_stdvec(&namespace).unwrap();
+        assert_eq!(
+            hex::encode(&bytes),
+            "20b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        );
     }
 }

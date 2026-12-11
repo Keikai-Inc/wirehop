@@ -70,6 +70,7 @@ pub struct Roster {
     peers: RwLock<HashMap<EndpointId, Ipv4Addr>>,
     routes: RwLock<HashMap<Ipv4Addr, Route>>,
     members: RwLock<HashMap<Ipv4Addr, String>>,
+    ml_dsa_pubs: RwLock<HashMap<EndpointId, hop_net::pq::MlDsaPublicKey>>,
     refresh: Notify,
 }
 
@@ -168,6 +169,32 @@ impl Roster {
 
     pub fn peer_count(&self) -> usize {
         self.peers.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Pin or update a peer's expected `ML-DSA-65` public key for VPN dataplane
+    /// PQ authentication.
+    pub fn set_peer_ml_dsa_pub(&self, endpoint: EndpointId, pk: hop_net::pq::MlDsaPublicKey) {
+        self.ml_dsa_pubs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(endpoint, pk);
+    }
+
+    /// Replace the `EndpointId -> MlDsaPublicKey` map (last-known-good if new map is empty).
+    pub fn replace_ml_dsa_pubs(
+        &self,
+        pubs: HashMap<EndpointId, hop_net::pq::MlDsaPublicKey>,
+    ) {
+        replace_table(&self.ml_dsa_pubs, pubs, "ml_dsa_pubs");
+    }
+
+    /// Expected `ML-DSA-65` public key for `endpoint`, if pinned on the roster.
+    pub fn peer_ml_dsa_pub(&self, endpoint: &EndpointId) -> Option<hop_net::pq::MlDsaPublicKey> {
+        self.ml_dsa_pubs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(endpoint)
+            .cloned()
     }
 
     /// Replace the egress table (address → route).

@@ -1,6 +1,14 @@
-use std::{any::Any, io, str, sync::Arc};
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
+use core::{any::Any, str};
+use std::io;
 
-use aes_gcm::{KeyInit, aead::AeadMutInPlace};
+use aes_gcm::{Aes128Gcm, KeyInit, aead::AeadInOut};
 use bytes::BytesMut;
 pub use rustls::Error;
 use rustls::{
@@ -18,6 +26,11 @@ use crate::{
     },
     transport_parameters::TransportParameters,
 };
+
+#[cfg(feature = "ring-ml-kem")]
+mod x25519mlkem768;
+#[cfg(feature = "ring-ml-kem")]
+pub use x25519mlkem768::X25519MLKEM768;
 
 impl From<Side> for rustls::Side {
     fn from(s: Side) -> Self {
@@ -61,12 +74,10 @@ impl crypto::Session for TlsSession {
                 Connection::Client(_) => None,
                 Connection::Server(ref session) => session.server_name().map(|x| x.into()),
             },
-            #[cfg(feature = "__rustls-post-quantum-test")]
             negotiated_key_exchange_group: self
                 .inner
                 .negotiated_key_exchange_group()
-                .expect("key exchange group is negotiated")
-                .name(),
+                .map(|kx| kx.name()),
         }))
     }
 
@@ -97,6 +108,7 @@ impl crypto::Session for TlsSession {
         self.inner.is_handshaking()
     }
 
+    #[allow(deprecated)]
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
         self.inner.read_hs(buf).map_err(|e| {
             if let Some(alert) = self.inner.alert() {
@@ -189,11 +201,8 @@ impl crypto::Session for TlsSession {
         };
 
         // This implements https://www.rfc-editor.org/rfc/rfc9001#name-retry-packet-integrity
-        let key = aes_gcm::Key::<aes_gcm::Aes128Gcm>::from_slice(key);
-        let nonce = aes_gcm::Nonce::from_slice(nonce);
-        let tag = aes_gcm::Tag::from_slice(tag);
-        aes_gcm::Aes128Gcm::new(key)
-            .decrypt_in_place_detached(nonce, aad, &mut [], tag)
+        Aes128Gcm::new(key.into())
+            .decrypt_inout_detached(nonce.into(), aad, [].as_mut().into(), tag.into())
             .is_ok()
     }
 
@@ -224,7 +233,7 @@ const RETRY_INTEGRITY_NONCE_V1: [u8; 12] = [
     0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
 ];
 
-impl crypto::HeaderKey for Box<dyn HeaderProtectionKey> {
+impl HeaderKey for Box<dyn HeaderProtectionKey> {
     fn decrypt(&self, pn_offset: usize, packet: &mut [u8]) {
         let (header, sample) = packet.split_at_mut(pn_offset + 4);
         let (first, rest) = header.split_at_mut(1);
@@ -255,6 +264,7 @@ impl crypto::HeaderKey for Box<dyn HeaderProtectionKey> {
 }
 
 /// Authentication data for (rustls) TLS session
+#[non_exhaustive]
 pub struct HandshakeData {
     /// The negotiated application protocol, if ALPN is in use
     ///
@@ -264,17 +274,19 @@ pub struct HandshakeData {
     ///
     /// Always `None` for outgoing connections
     pub server_name: Option<String>,
-    /// The key exchange group negotiated with the peer
-    #[cfg(feature = "__rustls-post-quantum-test")]
-    pub negotiated_key_exchange_group: rustls::NamedGroup,
+    /// The key exchange group negotiated with the peer. Useful for logging and metrics.
+    ///
+    /// `None` until the handshake has completed.
+    pub negotiated_key_exchange_group: Option<rustls::NamedGroup>,
 }
 
 /// A QUIC-compatible TLS client configuration
 ///
 /// noq implicitly constructs a `QuicClientConfig` with reasonable defaults within
-/// [`ClientConfig::with_root_certificates()`][root_certs] and [`ClientConfig::try_with_platform_verifier()`][platform].
-/// Alternatively, `QuicClientConfig`'s [`TryFrom`] implementation can be used to wrap around a
-/// custom [`rustls::ClientConfig`], in which case care should be taken around certain points:
+/// [`ClientConfig::with_root_certificates()`][root_certs] and
+/// [`ClientConfig::try_with_platform_verifier()`][platform]. Alternatively, `QuicClientConfig`'s
+/// [`TryFrom`] implementation can be used to wrap around a custom [`rustls::ClientConfig`], in
+/// which case care should be taken around certain points:
 ///
 /// - If `enable_early_data` is not set to true, then sending 0-RTT data will not be possible on
 ///   outgoing connections.
@@ -287,6 +299,7 @@ pub struct HandshakeData {
 ///
 /// [root_certs]: crate::config::ClientConfig::with_root_certificates()
 /// [platform]: crate::config::ClientConfig::try_with_platform_verifier()
+#[derive(Clone)] // cheap clone: Only one arc clone and some copied pointers
 pub struct QuicClientConfig {
     pub(crate) inner: Arc<rustls::ClientConfig>,
     initial: Suite,
@@ -318,8 +331,8 @@ impl QuicClientConfig {
 
     /// Initialize a sane QUIC-compatible TLS client configuration
     ///
-    /// QUIC requires that TLS 1.3 be enabled. Advanced users can use any [`rustls::ClientConfig`] that
-    /// satisfies this requirement.
+    /// QUIC requires that TLS 1.3 be enabled. Advanced users can use any [`rustls::ClientConfig`]
+    /// that satisfies this requirement.
     #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     pub(crate) fn new(verifier: Arc<dyn ServerCertVerifier>) -> Self {
         let inner = Self::inner(verifier);
@@ -344,6 +357,12 @@ impl QuicClientConfig {
         }
     }
 
+    /// Updates the set of ALPN protocols configured in the client config.
+    pub fn set_alpn_protocols(&mut self, alpn_protocols: Vec<Vec<u8>>) {
+        let config = Arc::make_mut(&mut self.inner);
+        config.alpn_protocols = alpn_protocols;
+    }
+
     #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     pub(crate) fn inner(verifier: Arc<dyn ServerCertVerifier>) -> rustls::ClientConfig {
         // Keep in sync with `with_platform_verifier()` above
@@ -361,7 +380,7 @@ impl QuicClientConfig {
 
 impl crypto::ClientConfig for QuicClientConfig {
     fn start_session(
-        self: Arc<Self>,
+        &self,
         version: u32,
         server_name: &str,
         params: &TransportParameters,
@@ -371,7 +390,7 @@ impl crypto::ClientConfig for QuicClientConfig {
             version,
             got_handshake_data: false,
             next_secrets: None,
-            inner: rustls::quic::Connection::Client(
+            inner: Connection::Client(
                 rustls::quic::ClientConnection::new(
                     self.inner.clone(),
                     version,
@@ -420,8 +439,8 @@ pub struct NoInitialCipherSuite {
     specific: bool,
 }
 
-impl std::fmt::Display for NoInitialCipherSuite {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NoInitialCipherSuite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self.specific {
             true => "invalid cipher suite specified",
             false => "no initial cipher suite found",
@@ -429,7 +448,7 @@ impl std::fmt::Display for NoInitialCipherSuite {
     }
 }
 
-impl std::error::Error for NoInitialCipherSuite {}
+impl core::error::Error for NoInitialCipherSuite {}
 
 /// A QUIC-compatible TLS server configuration
 ///
@@ -443,6 +462,7 @@ impl std::error::Error for NoInitialCipherSuite {}
 /// - The `rustls::ServerConfig` must have TLS 1.3 support enabled for conversion to succeed.
 ///
 /// [single]: crate::config::ServerConfig::with_single_cert()
+#[derive(Clone)] // clone is cheap: Just an Arc clone and some copied pointers
 pub struct QuicServerConfig {
     inner: Arc<rustls::ServerConfig>,
     initial: Suite,
@@ -453,7 +473,7 @@ impl QuicServerConfig {
     pub(crate) fn new(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
-    ) -> Result<Self, rustls::Error> {
+    ) -> Result<Self, Error> {
         let inner = Self::inner(cert_chain, key)?;
         Ok(Self {
             // We're confident that the *ring* default provider contains TLS13_AES_128_GCM_SHA256
@@ -476,6 +496,12 @@ impl QuicServerConfig {
         }
     }
 
+    /// Updates the set of ALPN protocols configured in the server config.
+    pub fn set_alpn_protocols(&mut self, alpn_protocols: Vec<Vec<u8>>) {
+        let config = Arc::make_mut(&mut self.inner);
+        config.alpn_protocols = alpn_protocols;
+    }
+
     /// Initialize a sane QUIC-compatible TLS server configuration
     ///
     /// QUIC requires that TLS 1.3 be enabled, and that the maximum early data size is either 0 or
@@ -485,7 +511,7 @@ impl QuicServerConfig {
     pub(crate) fn inner(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
-    ) -> Result<rustls::ServerConfig, rustls::Error> {
+    ) -> Result<rustls::ServerConfig, Error> {
         let mut inner = rustls::ServerConfig::builder_with_provider(configured_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap() // The *ring* default provider supports TLS 1.3
@@ -519,7 +545,7 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
 
 impl crypto::ServerConfig for QuicServerConfig {
     fn start_session(
-        self: Arc<Self>,
+        &self,
         version: u32,
         params: &TransportParameters,
     ) -> Box<dyn crypto::Session> {
@@ -529,7 +555,7 @@ impl crypto::ServerConfig for QuicServerConfig {
             version,
             got_handshake_data: false,
             next_secrets: None,
-            inner: rustls::quic::Connection::Server(
+            inner: Connection::Server(
                 rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params))
                     .unwrap(),
             ),
@@ -560,10 +586,8 @@ impl crypto::ServerConfig for QuicServerConfig {
         pseudo_packet.extend_from_slice(&orig_dst_cid);
         pseudo_packet.extend_from_slice(packet);
 
-        let nonce = aes_gcm::Nonce::from_slice(nonce);
-        let key = aes_gcm::Key::<aes_gcm::Aes128Gcm>::from_slice(key);
-        let tag = aes_gcm::Aes128Gcm::new(key)
-            .encrypt_in_place_detached(nonce, &pseudo_packet, &mut [])
+        let tag = Aes128Gcm::new(key.into())
+            .encrypt_inout_detached(nonce.into(), &pseudo_packet, [].as_mut().into())
             .unwrap();
         tag.into()
     }
@@ -576,9 +600,7 @@ pub(crate) fn initial_suite_from_provider(
         .cipher_suites
         .iter()
         .find_map(|cs| match (cs.suite(), cs.tls13()) {
-            (rustls::CipherSuite::TLS13_AES_128_GCM_SHA256, Some(suite)) => {
-                Some(suite.quic_suite())
-            }
+            (CipherSuite::TLS13_AES_128_GCM_SHA256, Some(suite)) => Some(suite.quic_suite()),
             _ => None,
         })
         .flatten()
@@ -590,6 +612,7 @@ pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 #[cfg(feature = "ring")]
+#[allow(deprecated)]
 pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

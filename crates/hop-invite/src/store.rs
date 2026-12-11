@@ -139,6 +139,11 @@ where
         }
 
         let inv = &mut self.invites[idx];
+        // Guard against zero-use or already-exhausted entries (`max_uses == Some(0)`).
+        if inv.max_uses.is_some_and(|max| max == 0 || inv.uses >= max) {
+            self.invites.remove(idx);
+            return None;
+        }
         let consumed = Consumed { id: inv.id.clone(), payload: inv.payload.clone() };
         inv.uses += 1;
         if inv.max_uses.map(|max| inv.uses >= max).unwrap_or(true) {

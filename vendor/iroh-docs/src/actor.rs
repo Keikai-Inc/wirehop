@@ -8,10 +8,9 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
-use futures_util::FutureExt;
 use iroh_blobs::Hash;
 use irpc::channel::mpsc;
-use n0_future::{task::JoinSet, time::Duration};
+use n0_future::{task::JoinSet, time::Duration, TryFutureExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 #[cfg(wasm_browser)]
@@ -674,12 +673,6 @@ impl Actor {
                     }
                     continue;
                 }
-                // wirehop backport of the iroh-docs 0.101 fix: every streaming
-                // action (ListAuthors / ListReplicas / GetMany) spawns a reply
-                // task into `self.tasks`. Without draining finished ones here
-                // the JoinSet keeps each completed task's cell forever, and a
-                // host that polls the doc a few times a second leaks tens of
-                // KB/s for the life of the actor (1.6 GB/day observed).
                 Some(res) = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     if let Err(err) = res {
                         if !err.is_cancelled() {
@@ -729,6 +722,8 @@ impl Actor {
             Action::Shutdown { .. } => {
                 unreachable!("Shutdown is handled in run()")
             }
+            #[cfg(test)]
+            Action::DebugTasksLen { reply } => send_reply(reply, self.tasks.len()),
             Action::ImportAuthor { author, reply } => {
                 let id = author.id();
                 send_reply(reply, self.store.import_author(author).map(|_| id))
@@ -749,15 +744,14 @@ impl Actor {
                 }
                 Ok(id)
             }),
-            #[cfg(test)]
-            Action::DebugTasksLen { reply } => send_reply(reply, self.tasks.len()),
             Action::ListAuthors { reply } => {
                 let iter = self
                     .store
                     .list_authors()
                     .map(|a| a.map(|a| a.map(|a| AuthorListResponse { author_id: a.id() })));
-                self.tasks
-                    .spawn_local(iter_to_irpc(reply, iter).map(|_| ()));
+                self.tasks.spawn_local(async move {
+                    iter_to_irpc(reply, iter).await.ok();
+                });
                 Ok(())
             }
             Action::ListReplicas { reply } => {
@@ -765,8 +759,9 @@ impl Actor {
                 let iter = iter.map(|inner| {
                     inner.map(|res| res.map(|(id, capability)| ListResponse { id, capability }))
                 });
-                self.tasks
-                    .spawn_local(iter_to_irpc(reply, iter).map(|_| ()));
+                self.tasks.spawn_local(async move {
+                    iter_to_irpc(reply, iter).await.ok();
+                });
                 Ok(())
             }
             Action::ContentHashes { reply } => {
@@ -909,7 +904,7 @@ impl Actor {
                     .ensure_open(&namespace)
                     .and_then(|_| self.store.get_many(namespace, query));
                 self.tasks
-                    .spawn_local(iter_to_irpc(reply, iter).map(|_| ()));
+                    .spawn_local(iter_to_irpc(reply, iter).map_ok_or_else(|_| (), |_| ()));
                 Ok(())
             }
             ReplicaAction::DropReplica { reply } => send_reply_with(reply, self, |this| {
@@ -1143,7 +1138,7 @@ mod tests {
     }
 
     /// Tests that streamer tasks spawned into `Actor.tasks` are reaped
-    /// once they complete (backported from iroh-docs 0.101).
+    /// once they complete.
     ///
     /// The three streaming actions (`ListAuthors`, `ListReplicas`, and
     /// `ReplicaAction::GetMany`) each `spawn_local` a task into

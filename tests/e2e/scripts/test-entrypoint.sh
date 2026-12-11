@@ -155,6 +155,15 @@ run_test test_sync_push
 run_test test_sync_pull
 run_test test_json_output
 
+# ── rsync/scp parity ──
+echo ""
+echo "--- rsync/scp parity ---"
+run_test test_cp_rename_single_file
+run_test test_cp_remote_glob
+run_test test_sync_push_exclude_delete
+run_test test_sync_pull_filters_and_dry_run
+run_test test_sync_backup_and_remove_source
+
 # ── JS Bindings (hop.exec / hop.fleet) ──
 echo ""
 echo "--- JS Bindings ---"

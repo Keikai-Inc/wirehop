@@ -13,7 +13,9 @@ pub mod logsearch;
 pub mod net;
 pub mod netdoc;
 pub mod netstats;
+pub mod onboard;
 pub mod posture;
+pub mod pq;
 #[cfg(unix)]
 pub mod privsep;
 pub mod proto;

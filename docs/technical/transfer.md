@@ -2,14 +2,21 @@
 
 ## Session Dispatch
 
-The host-side handler `host_transfer_session()` in `crates/hop-core/src/transfer/mod.rs` dispatches based on a mode x direction matrix:
+The host-side handler `host_transfer_session()` in `crates/hop-core/src/transfer/mod.rs` dispatches based on a mode x direction matrix. Each cell runs one generic `serve_*` function — the same code whether the daemon runs it in-process or the privsep helper runs it over its stdio:
 
 | Mode | Direction | Host Role | Helper Mode |
 |---|---|---|---|
 | `Copy` | `Push` (client->host) | Receive files | `"receive"` |
 | `Copy` | `Pull` (host->client) | Send files | `"send"` or `"send-recursive"` |
 | `Sync` | `Push` (client->host) | Receive sync | `"sync-receive"` |
-| `Sync` | `Pull` (host->client) | Send sync | `"sync-send"` or `"sync-send-delete"` |
+| `Sync` | `Pull` (host->client) | Send sync | `"sync-send"` or `"sync-send-delete"` (+ `--dry-run`) |
+
+| Cell | Function |
+|---|---|
+| Copy push | `serve_receive` |
+| Copy pull | `serve_send` |
+| Sync push | `serve_sync_receive` |
+| Sync pull | `serve_sync_send` |
 
 ### Privilege Separation
 
@@ -35,6 +42,78 @@ TransferMsg::Negotiated {
 
 For `hop/0`, `NegotiatedParams::legacy()` is used: no compression, 64 KiB chunks.
 
+#### Transfer options (features version 3)
+
+At `features_version >= 3` the client sends exactly one
+`TransferMsg::Options(String)` right after negotiation, in every mode. The
+payload is JSON of `transfer::options::TransferOptions`:
+
+| Group | Fields | Applied by |
+|---|---|---|
+| Filtering | `filters` (rsync rule text, `. FILE` merges expanded by the client), `delete_excluded`, `files_from` | whoever walks a tree |
+| Selection | `max_size`, `min_size`, `update`, `existing`, `ignore_existing`, `size_only`, `ignore_times`, `whole_file`, `max_delete` | whoever computes the sync plan |
+| Receiver | `backup`, `backup_dir`, `suffix`, `dest_may_be_file` | the receiver |
+| Sender | `copy_links`, `one_file_system`, `bwlimit`, `remove_source_files` | the sender |
+
+JSON, not a bincode struct, because bincode cannot grow fields. Defaults are
+omitted (`{}` for a plain transfer) and the host parses with
+`deny_unknown_fields`, so a host that does not know a new option refuses the
+transfer instead of ignoring the option. No further features-version bump is
+needed to add options.
+
+Host handling, in order:
+
+1. Read `Options`, validate (`backup_dir` without `..`, `suffix` without `/`,
+   rules that compile).
+2. Sandbox policy: `remove_source_files` on a pull is a write and is denied
+   under `read_only`; an absolute `backup_dir` must be inside `allowed_paths`.
+3. A `remote_path` ending in `/` clears `dest_may_be_file`.
+4. Attach to `NegotiatedParams::opts` (and build the `--bwlimit` limiter).
+5. On the privsep path, re-encode the message and hand it to
+   `proxy_via_helper` as a stdin **prelude**; the helper reads it as its first
+   message, exactly as the in-process path did.
+
+Older peers: the client sends nothing below v3 and checks
+`TransferOptions::needs_host_support(push)`. Options the client applies on its
+own (push-side walking and planning, pull-side receiving) still work; the rest
+fail with an "upgrade hop on the host" error. `dest_may_be_file` is dropped
+silently, keeping the old "file goes inside the path" behaviour.
+
+### Filters
+
+`transfer/filter.rs` implements rsync's FILTER RULES (wildcards, anchoring,
+dir-only, `***`, first match wins, `!` clear) plus per-directory merge files.
+Each side filters the tree it walks (`listing::Walker`), so an excluded
+directory is never read or hashed:
+
+| Rule | Sender walk | Receiver walk |
+|---|---|---|
+| `-` exclude | skipped | hidden (so never planned for deletion) unless `delete_excluded` |
+| `+` include | kept | kept |
+| `P` protect | ignored | hidden, even with `delete_excluded` |
+| `: FILE` / `:- FILE` | rules read from FILE in each directory walked, scoped to it | same, from the receiver's own tree |
+
+The planner also re-filters the peer's listing with the global rules
+(`Walker::filter_listing`), so a host that predates options cannot get an
+excluded path deleted. Backups inside the destination get an automatic
+protect rule (`P /<backup_dir>/***` or `P *<suffix>`).
+
+### Acks and `--remove-source-files`
+
+A sender removes a source file only after the receiver's `FileAck { success:
+true }` for it. `progress::AckTracker` wraps the progress reporter and records
+confirmations from every ack path, including the delta sender's reader task.
+The sync-pull host reads acks until the client's `Done` instead of counting
+them: the delta reader may already have consumed some.
+
+### Dry-run pull and old helpers
+
+Before v3 the privsep `sync-send` helper always planned with `dry_run =
+false`, so `hop sync -n host:dir ./` transferred for real when the daemon ran
+as root. The helper now takes `--dry-run`, and the client answers a plan it
+asked to dry-run with `PlanAck { proceed: host_dry_run }`: a host that ignored
+the flag gets `proceed: false` and sends nothing.
+
 #### Features Version
 
 `features_version` gates the listing encoding. Each side sends its own value and
@@ -46,6 +125,7 @@ must never grow fields).
 |---|---|
 | `1` | Single uncompressed `FileList` / `TransferPlan` frame |
 | `2` | zstd-compressed `FileListChunk` / `TransferPlanChunk` batches of `LIST_CHUNK_ENTRIES` (5,000) |
+| `3` | as `2`, plus one `Options` message from the client after negotiation |
 
 Version 1 caps a transfer at whatever fits in one frame: `MAX_FRAME_LEN` is
 16 MiB, roughly 140k entries. Past that the receiver rejects the frame and the
@@ -247,12 +327,14 @@ pub fn walk_directory(root: &Path) -> Result<Vec<FileEntry>>
 
 ### Sync Plan Computation
 
-`compute_sync_plan()` compares source and destination file lists:
+`compute_sync_plan_with(source, dest, delete, opts)` compares source and destination file lists (`compute_sync_plan` = default options):
 - Files with matching path + size + mtime + content_hash: skip
 - Files present in source but not destination: send
 - Files present in destination but not source: delete (if `delete_extraneous`)
 - Changed files (different size, mtime, or content_hash): send
 - Delta candidates: existing files >= `DELTA_MIN_FILE_SIZE` that are present on both sides
+- Selection options: `size_only` stops at the size check, `ignore_times` sends everything, `update` skips files newer on the receiver, `existing` / `ignore_existing` restrict by presence on the receiver, `max_size` / `min_size` skip regular files (still part of the source, so never deleted), `whole_file` empties the delta candidates, `max_delete` truncates deletions and records `deletes_withheld`
+- Symlinks with no hash compare by target and mtime
 
 ## Helper: Privilege Separation
 
@@ -279,12 +361,15 @@ Spawns a child process running as the target user:
 
 | Mode | Function |
 |---|---|
-| `receive` | Receive files from the stream, write to disk |
-| `send` | Send a single file |
-| `send-recursive` | Send a directory tree |
-| `sync-receive` | Full sync protocol: send listing, read plan, receive files, handle deltas |
-| `sync-send` | Send listing, compute plan, send changed files |
-| `sync-send-delete` | Same as sync-send but with `delete_extraneous` |
+| `receive` | `serve_receive` |
+| `send` | `serve_send` (single file) |
+| `send-recursive` | `serve_send` (directory tree) |
+| `sync-receive` | `serve_sync_receive` |
+| `sync-send` | `serve_sync_send` |
+| `sync-send-delete` | `serve_sync_send` with `delete_extraneous` |
+
+`--dry-run` passes the client's dry-run flag to `sync-send`. At features
+version >= 3 the helper first reads the replayed `Options` message from stdin.
 
 ### Entry Point
 
@@ -303,7 +388,7 @@ For each `FileEntry`:
 - **Directories**: `CreateDirectory(DirEntry { path, mode, mtime })`
 - **Regular files**: `FileHeader` -> `FileData` chunks -> `FileEnd`
 
-File data is read in chunks sized by `ChunkSizer`, optionally zstd-compressed. A reusable read buffer is allocated once at max chunk size.
+File data is read in chunks sized by `ChunkSizer`, optionally zstd-compressed. A reusable read buffer is allocated once at max chunk size. With `--bwlimit`, every data chunk and delta literal is paced through `NegotiatedParams::throttle` (a shared `RateLimiter`).
 
 ## Receiver
 
@@ -314,6 +399,8 @@ pub async fn receive_files(send, recv, dest_dir, progress, params) -> Result<u64
 ```
 
 - Writes each file to a temp file, then renames atomically for crash safety
+- With `--backup`, moves the file being replaced (or deleted) to its backup path first
+- `rename_single_file` (local-only option) writes the one top-level file under the destination's name (`hop cp f host:newname`, `hop cp host:f ./newname`)
 - Sets file permissions (`mode`) and modification time (`mtime`) after write
 - Path traversal protection via `safe_join()` -- rejects `..` components
 - Sends `FileAck { path, success, error }` for each completed file/directory/delete
@@ -329,4 +416,4 @@ pub fn hash_file_content(path: &Path) -> Result<u64>
 
 Uses xxHash3-64 in streaming mode (64 KiB read buffer) to hash file contents without loading the entire file into memory. The hash is stored in `FileEntry.content_hash` for sync comparison.
 
-*Last updated: v0.9.40*
+*Last updated: v0.9.40 (transfer features v3)*

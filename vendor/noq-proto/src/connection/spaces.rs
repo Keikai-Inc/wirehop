@@ -1,19 +1,21 @@
-use std::{
-    cmp,
+use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    mem,
-    net::IpAddr,
-    ops::{Bound, Index, IndexMut},
+    vec::Vec,
+};
+use core::{
+    cmp, mem,
+    ops::{Index, IndexMut, Range},
 };
 
-use rand::Rng;
-use rustc_hash::FxHashSet;
-use sorted_index_buffer::SortedIndexBuffer;
+use rand::{CryptoRng, RngExt};
 use tracing::trace;
 
-use super::PathId;
+use super::{PathId, packet_map::PacketMap, paths::PathResponses, paths::PathRetransmits};
 use crate::{
-    Dir, Duration, FourTuple, Instant, StreamId, TransportError, TransportErrorCode, VarInt,
+    Dir, Duration, FourTuple, FxHashSet, Instant, StreamId, TransportError,
+    TransportErrorCode, VarInt,
+    cid_queue::CidQueue,
     connection::StreamsState,
     frame::{self, AddAddress, RemoveAddress},
     packet::SpaceId,
@@ -34,7 +36,7 @@ pub(super) struct PacketSpace {
 }
 
 impl PacketSpace {
-    pub(super) fn new(now: Instant, space: SpaceId, rng: &mut (impl Rng + ?Sized)) -> Self {
+    pub(super) fn new(now: Instant, space: SpaceId, rng: &mut (impl CryptoRng + ?Sized)) -> Self {
         let number_space_0 = PacketNumberSpace::new(now, space, rng);
         Self {
             pending: Retransmits::default(),
@@ -85,8 +87,6 @@ impl PacketSpace {
 
     /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
     ///
-    /// Does nothing if no tail loss probe needs to be sent.
-    ///
     /// Probes are sent similarly to normal packets when an expected ACK has not arrived. We never
     /// deem a packet lost until we receive an ACK that should have included it, but if a trailing
     /// run of packets (or their ACKs) are lost, this might not happen in a timely fashion. We send
@@ -97,29 +97,25 @@ impl PacketSpace {
     /// waiting to be sent, then we retransmit in-flight data to reduce odds of loss. If there's no
     /// in-flight data either, we're probably a client guarding against a handshake
     /// anti-amplification deadlock and we just make something up.
-    pub(super) fn maybe_queue_probe(
+    pub(super) fn queue_tail_loss_probe(
         &mut self,
         path_id: PathId,
         request_immediate_ack: bool,
         streams: &StreamsState,
     ) {
-        if self.for_path(path_id).loss_probes == 0 {
-            return;
-        }
-
         if request_immediate_ack {
             // The probe should be ACKed without delay (should only be used in the Data space and
             // when the peer supports the acknowledgement frequency extension)
-            self.for_path(path_id).immediate_ack_pending = true;
+            self.for_path(path_id).pending_immediate_ack = true;
         }
 
-        // Retransmit the data of the oldest in-flight packet
+        // We prefer to send new data to make most efficient use of bandwidth.
         if !self.pending.is_empty(streams) {
             // There's real data to send here, no need to make something up
             return;
         }
 
-        // We use retransmits from any path.
+        // Retransmit data from the oldest in-flight data from any path
         for packet in self
             .number_spaces
             .values_mut()
@@ -136,31 +132,38 @@ impl PacketSpace {
         // Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
         // happen in rare cases during the handshake when the server becomes blocked by
         // anti-amplification.
-        if !self.for_path(path_id).immediate_ack_pending {
-            self.for_path(path_id).ping_pending = true;
+        if !self.for_path(path_id).pending_immediate_ack {
+            self.for_path(path_id).pending_ping = true;
         }
     }
 
     /// Whether there is anything to send in this space
     ///
-    /// For the data space [`Connection::can_send_1rtt`] also needs to be consulted.
+    /// For the data space [`Connection::can_send_1rtt`] also needs to be consulted. Prefer
+    /// to use [`Connection::space_can_send`] which handles this.
     ///
     /// [`Connection::can_send_1rtt`]: super::Connection::can_send_1rtt
+    /// [`Connection::space_can_send`]: super::Connection::space_can_send
     pub(super) fn can_send(&self, path_id: PathId, streams: &StreamsState) -> SendableFrames {
         let acks = self
             .number_spaces
             .values()
             .any(|pns| pns.pending_acks.can_send());
-        let path_exclusive = self
+        let probing_frames = self
             .number_spaces
             .get(&path_id)
-            .is_some_and(|s| s.ping_pending || s.immediate_ack_pending);
-        let other = !self.pending.is_empty(streams) || path_exclusive;
+            .is_some_and(|s| !s.pending_path_responses.is_empty());
+        let space_specific = self
+            .number_spaces
+            .get(&path_id)
+            .is_some_and(|s| s.pending_ping || s.pending_immediate_ack);
+        let other = !self.pending.is_empty(streams);
         SendableFrames {
             acks,
-            other,
             close: false,
-            path_exclusive,
+            probing_frames,
+            space_specific,
+            other,
         }
     }
 }
@@ -216,29 +219,52 @@ impl IndexMut<SpaceKind> for [PacketSpace; 3] {
     }
 }
 
-/// The per-path packet number space to support multipath.
+/// The state of a single packet number space.
 ///
-/// This contains the data specific to a per-path packet number space.  You should access
-/// this via [`PacketSpace::for_path`].
+/// In RFC9000 there are 3 packet number spaces: Initial, Handshake and Data. In QUIC
+/// Multipath there are multiple packet number spaces for Data, each identified by a
+/// [`PathId`].
+///
+/// This contains the state for a packet number space which is not specific to the 4-tuple
+/// this space is currently using. The 4-tuple specific state, like congestion controller,
+/// pacing, ECN, MTU etc, is stored in [`PathData`].
+///
+/// Note that the `Initial`, `Handshake` and `Data(PathId(0))` space all share the same
+/// [`PathData`].
+///
+/// You should access this via [`PacketSpace::for_path`].
+///
+/// [`PathData`]: super::paths::PathData
 pub(super) struct PacketNumberSpace {
+    /// Whether the path has already been considered opened from an application perspective.
+    ///
+    /// This means, for paths other than the original [`PathId::ZERO`], a first path
+    /// challenge has been responded to, regardless of the initial validation status of the
+    /// path. This state is irreversible, since it's not affected by the path being closed.
+    ///
+    /// Sending a PATH_CHALLENGE and receiving a valid response before the application is
+    /// informed of the path, is a way to ensure the path is usable before it is
+    /// reported. This is not required by the spec, and in the future might be changed for
+    /// simply requiring a first ack'd packet.
+    pub(super) open_status: OpenStatus,
+
     /// Highest received packet number, if any
-    pub(super) rx_packet: Option<u64>,
+    pub(super) largest_received_packet_number: Option<u64>,
     /// The packet number of the next packet that will be sent, if any. In the Data space, the
     /// packet number stored here is sometimes skipped by [`PacketNumberFilter`] logic.
     pub(super) next_packet_number: u64,
     /// The largest packet number the remote peer acknowledged in an ACK frame.
-    pub(super) largest_acked_packet: Option<u64>,
-    pub(super) largest_acked_packet_sent: Instant,
+    pub(super) largest_acked_packet_pn: Option<u64>,
+    pub(super) largest_acked_packet_send_time: Instant,
     /// The highest-numbered ACK-eliciting packet we've sent
     pub(super) largest_ack_eliciting_sent: u64,
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
     pub(super) unacked_non_ack_eliciting_tail: u64,
     /// Transmitted but not acked
-    // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
-    pub(super) sent_packets: SortedIndexBuffer<SentPacket>,
+    pub(super) sent_packets: PacketMap<SentPacket>,
     /// Packets that were deemed lost
     // Older packets are regularly removed in `Connection::drain_lost_packets`.
-    pub(super) lost_packets: SortedIndexBuffer<LostPacket>,
+    pub(super) lost_packets: BTreeMap<u64, LostPacket>,
     /// Number of explicit congestion notification codepoints seen on incoming packets
     pub(super) ecn_counters: frame::EcnCounts,
     /// Recent ECN counters sent by the peer in ACK frames
@@ -248,18 +274,23 @@ pub(super) struct PacketNumberSpace {
     /// distinguishing between ECN bleaching and counts having been updated by a near-simultaneous
     /// ACK already processed in another space.
     pub(super) ecn_feedback: frame::EcnCounts,
-    /// A PING frame needs to be sent on this path
-    pub(super) ping_pending: bool,
-    /// An IMMEDIATE_ACK (draft-ietf-quic-ack-frequency) frame needs to be sent on this path
-    pub(super) immediate_ack_pending: bool,
+    /// A PING frame needs to be sent on this path.
+    pub(super) pending_ping: bool,
+    /// Packet numbers to acknowledge.
+    pub(super) pending_acks: PendingAcks,
+    /// An IMMEDIATE_ACK (draft-ietf-quic-ack-frequency) frame needs to be sent on this path.
+    pub(super) pending_immediate_ack: bool,
+    /// Responses to path challenges that need to be sent, on and off-path.
+    ///
+    /// Responses are only tied to the 4-tuple they were received on, not to a specific path
+    /// generation. Whether the response is on or off-path only depends on the path's
+    /// 4-tuple at sending time.
+    pub(super) pending_path_responses: PathResponses,
     /// Packet deduplicator
     pub(super) dedup: Dedup,
-    /// Packet numbers to acknowledge
-    pub(super) pending_acks: PendingAcks,
 
     //
     // Loss Detection
-    //
     /// The time the most recently sent retransmittable packet was sent.
     pub(super) time_of_last_ack_eliciting_packet: Option<Instant>,
     /// Earliest time when we might declare a packet lost.
@@ -276,26 +307,28 @@ pub(super) struct PacketNumberSpace {
 }
 
 impl PacketNumberSpace {
-    pub(super) fn new(now: Instant, space: SpaceId, rng: &mut (impl Rng + ?Sized)) -> Self {
+    pub(super) fn new(now: Instant, space: SpaceId, rng: &mut (impl CryptoRng + ?Sized)) -> Self {
         let pn_filter = match space {
             SpaceId::Initial | SpaceId::Handshake => None,
             SpaceId::Data => Some(PacketNumberFilter::new(rng)),
         };
         Self {
-            rx_packet: None,
+            open_status: OpenStatus::default(),
+            largest_received_packet_number: None,
             next_packet_number: 0,
-            largest_acked_packet: None,
-            largest_acked_packet_sent: now,
+            largest_acked_packet_pn: None,
+            largest_acked_packet_send_time: now,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: SortedIndexBuffer::new(),
-            lost_packets: SortedIndexBuffer::new(),
+            sent_packets: PacketMap::new(),
+            lost_packets: BTreeMap::new(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
-            ping_pending: false,
-            immediate_ack_pending: false,
-            dedup: Default::default(),
+            pending_ping: false,
             pending_acks: PendingAcks::new(),
+            pending_immediate_ack: false,
+            pending_path_responses: PathResponses::default(),
+            dedup: Default::default(),
             time_of_last_ack_eliciting_packet: None,
             loss_time: None,
             loss_probes: 0,
@@ -310,20 +343,22 @@ impl PacketNumberSpace {
             SpaceId::Data => Some(PacketNumberFilter::disabled()),
         };
         Self {
-            rx_packet: None,
+            open_status: OpenStatus::default(),
+            largest_received_packet_number: None,
             next_packet_number: 0,
-            largest_acked_packet: None,
-            largest_acked_packet_sent: now,
+            largest_acked_packet_pn: None,
+            largest_acked_packet_send_time: now,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: SortedIndexBuffer::new(),
-            lost_packets: SortedIndexBuffer::new(),
+            sent_packets: PacketMap::new(),
+            lost_packets: BTreeMap::new(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
-            ping_pending: false,
-            immediate_ack_pending: false,
-            dedup: Default::default(),
+            pending_ping: false,
             pending_acks: PendingAcks::new(),
+            pending_immediate_ack: false,
+            pending_path_responses: PathResponses::default(),
+            dedup: Default::default(),
             time_of_last_ack_eliciting_packet: None,
             loss_time: None,
             loss_probes: 0,
@@ -335,7 +370,7 @@ impl PacketNumberSpace {
     ///
     /// In the Data space, the connection's [`PacketNumberFilter`] must be used rather than calling
     /// this directly.
-    pub(super) fn get_tx_number(&mut self, rng: &mut (impl Rng + ?Sized)) -> u64 {
+    pub(super) fn get_tx_number(&mut self, rng: &mut (impl CryptoRng + ?Sized)) -> u64 {
         // TODO: Handle packet number overflow gracefully
         assert!(self.next_packet_number < 2u64.pow(62));
         let mut pn = self.next_packet_number;
@@ -362,7 +397,7 @@ impl PacketNumberSpace {
     }
 
     /// Checks whether a skipped packet number was ACKed.
-    pub(super) fn check_ack(&self, range: std::ops::Range<u64>) -> Result<(), TransportError> {
+    pub(super) fn check_ack(&self, range: core::ops::Range<u64>) -> Result<(), TransportError> {
         if let Some(ref filter) = self.pn_filter
             && filter
                 .prev_skipped_packet_number
@@ -416,27 +451,6 @@ impl PacketNumberSpace {
         Some(packet)
     }
 
-    /// Span of retained sent packets (`largest_sent - oldest_unacked`). (hop fork.)
-    ///
-    /// `sent_packets` is a sparse buffer whose backing storage is sized to this
-    /// span, not to the number of live entries — a single never-ACKed oldest
-    /// packet pins the lower bound open while newer packets keep extending the
-    /// upper bound. Used to bound per-path retention; see `PathData::sent`.
-    pub(super) fn sent_packets_span(&self) -> u64 {
-        let mut keys = self.sent_packets.keys();
-        match (keys.next(), keys.next_back()) {
-            (Some(lo), Some(hi)) => hi - lo,
-            _ => 0,
-        }
-    }
-
-    /// Evict and return the oldest retained sent packet, advancing the buffer's
-    /// lower bound past the whole trailing run of already-removed slots. (hop fork.)
-    pub(super) fn forget_oldest_sent_packet(&mut self) -> Option<SentPacket> {
-        let oldest = self.sent_packets.keys().next()?;
-        self.take(oldest)
-    }
-
     /// May return a packet that should be forgotten
     pub(super) fn sent(&mut self, number: u64, packet: SentPacket) -> Option<SentPacket> {
         // Retain state for at most this many non-ACK-eliciting packets sent after the most recently
@@ -452,12 +466,9 @@ impl PacketNumberSpace {
             self.unacked_non_ack_eliciting_tail = 0;
             self.largest_ack_eliciting_sent = number;
         } else if self.unacked_non_ack_eliciting_tail > MAX_UNACKED_NON_ACK_ELICTING_TAIL {
-            let oldest_after_ack_eliciting = self
+            let (oldest_after_ack_eliciting, _) = self
                 .sent_packets
-                .keys_range((
-                    Bound::Excluded(self.largest_ack_eliciting_sent),
-                    Bound::Unbounded,
-                ))
+                .iter_range(self.largest_ack_eliciting_sent + 1..u64::MAX)
                 .next()
                 .unwrap();
             // Per https://www.rfc-editor.org/rfc/rfc9000.html#name-frames-and-frame-types,
@@ -474,7 +485,9 @@ impl PacketNumberSpace {
             self.unacked_non_ack_eliciting_tail += 1;
         }
 
-        self.sent_packets.insert(number, packet);
+        self.sent_packets
+            .insert(number, packet)
+            .expect("packet numbers are assigned in increasing order");
         forgotten
     }
 
@@ -487,18 +500,23 @@ impl PacketNumberSpace {
     }
 }
 
-/// Per-path largest-acknowledged packet numbers carried by a sent packet.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenStatus {
+    /// The application has not yet been informed of this path.
+    #[default]
+    Pending,
+    /// The application has been informed of this path.
+    Informed,
+}
+
+/// Per-path largest-acknowledged packet numbers carried by a sent packet (WireHop patch).
 ///
-/// A `TinyVec` rather than an `FxHashMap<PathId, u64>`: the common case is a
-/// packet acknowledging just one or two paths, which now needs NO heap
-/// allocation. The previous `FxHashMap` allocated a fresh map per *sent* packet
-/// and retained it in the in-flight set, multiplied by the number of concurrent
-/// multipath paths — a multi-GB leak under load at high path counts. (hop fork.)
+/// Inline `TinyVec` instead of `FxHashMap<PathId, u64>`: avoids per-sent-packet heap
+/// allocation in the common 1-2 path case under multipath load.
 #[derive(Debug, Clone, Default)]
 pub(super) struct LargestAckedPns(tinyvec::TinyVec<[(PathId, u64); 2]>);
 
 impl LargestAckedPns {
-    /// Set the largest acked packet number for `path_id` (replacing any prior).
     pub(super) fn insert(&mut self, path_id: PathId, pn: u64) {
         if let Some(e) = self.0.iter_mut().find(|e| e.0 == path_id) {
             e.1 = pn;
@@ -511,32 +529,37 @@ impl LargestAckedPns {
         self.0.is_empty()
     }
 
-    /// Iterate `(path_id, largest_pn)` — mirrors `FxHashMap::iter`, so call
-    /// sites that expect `(&PathId, &u64)` are unchanged.
+    pub(super) fn keys(&self) -> impl Iterator<Item = &PathId> {
+        self.0.iter().map(|(k, _)| k)
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = (&PathId, &u64)> {
-        self.0.iter().map(|(p, pn)| (p, pn))
+        self.0.iter().map(|(k, v)| (k, v))
     }
 }
 
 /// Represents one or more packets subject to retransmission
 #[derive(Debug, Clone)]
 pub(super) struct SentPacket {
-    /// [`PathData::generation`](super::PathData::generation) of the path on which this packet was sent
+    /// [`PathData::generation`](super::PathData::generation) of the path on which this packet was
+    /// sent
     pub(super) path_generation: u64,
     /// The time the packet was sent.
     pub(super) time_sent: Instant,
-    /// The number of bytes sent in the packet, not including UDP or IP overhead, but including QUIC
-    /// framing overhead. Zero if this packet is not counted towards congestion control, i.e. not an
-    /// "in flight" packet.
+    /// The number of bytes sent in the packet, not including UDP or IP overhead, but including
+    /// QUIC framing overhead. Zero if this packet is not counted towards congestion control,
+    /// i.e. not an "in flight" packet.
     pub(super) size: u16,
     /// Whether an acknowledgement is expected directly in response to this packet.
     pub(super) ack_eliciting: bool,
     /// The largest packet number acknowledged by this packet
     pub(super) largest_acked: LargestAckedPns,
     /// Data which needs to be retransmitted in case the packet is lost.
-    /// The data is boxed to minimize `SentPacket` size for the typical case of
-    /// packets only containing ACKs and STREAM frames.
+    ///
+    /// These might be retransmitted over any available path in the same [`SpaceKind`].
     pub(super) retransmits: ThinRetransmits,
+    /// Retransmittable data specific to a path generation.
+    pub(super) path_retransmits: PathRetransmits,
     /// Metadata for stream frames in a packet
     ///
     /// The actual application data is stored with the stream state.
@@ -550,27 +573,33 @@ pub(super) struct LostPacket {
     pub(super) time_sent: Instant,
 }
 
-/// Retransmittable data queue
+/// Retransmittable data queue.
+///
+/// Data in this queue must be retransmittable over any path in the same [`SpaceKind`].
 #[allow(unreachable_pub)] // fuzzing only
 #[derive(Debug, Default, Clone)]
 pub struct Retransmits {
     pub(super) max_data: bool,
     pub(super) max_stream_id: [bool; 2],
+    pub(super) streams_blocked: [bool; 2],
     pub(super) reset_stream: Vec<(StreamId, VarInt)>,
     pub(super) stop_sending: Vec<frame::StopSending>,
     pub(super) max_stream_data: FxHashSet<StreamId>,
     pub(super) crypto: VecDeque<frame::Crypto>,
-    pub(super) new_cids: Vec<IssuedCid>,
+    pub(super) new_cids: PendingNewCids,
     pub(super) retire_cids: Vec<(PathId, u64)>,
     pub(super) ack_frequency: bool,
     pub(super) handshake_done: bool,
-    pub(super) observed_addr: bool,
     /// Whether we should inform the peer we will allow higher [`PathId`]s.
     pub(super) max_path_id: bool,
     /// Whether we should inform the peer that their max [`PathId`] is blocking our attempt to open
     /// new paths.
-    // TODO(@divma): we need logic to prevent sending this more than once after being ack-d once
-    pub(super) paths_blocked: bool,
+    ///
+    /// Stores the remote_max_path_id at the time this was generated.
+    /// This frame is entirely informational, so when it's retransmitted, the remote_max_path_id is
+    /// intentionally not updated to preserve the fact that this was the state of the client at
+    /// some point.
+    pub(super) paths_blocked: Option<PathId>,
     /// For each enqueued NEW_TOKEN frame, a copy of the path's remote address
     ///
     /// There are 2 reasons this is unusual:
@@ -590,10 +619,15 @@ pub struct Retransmits {
     pub(super) new_tokens: Vec<FourTuple>,
     /// Paths which need to be abandoned
     pub(super) path_abandon: BTreeMap<PathId, TransportErrorCode>,
-    /// If a [`frame::PathStatusAvailable`] and [`frame::PathStatusBackup`] need to be sent for a path
+    /// If a [`frame::PathStatusAvailable`] and [`frame::PathStatusBackup`] need to be sent for a
+    /// path
     pub(super) path_status: BTreeSet<PathId>,
-    /// If a PATH_CIDS_BLOCKED frame needs to be sent for a path
-    pub(super) path_cids_blocked: BTreeSet<PathId>,
+    /// Whether a PATH_CIDS_BLOCKED frame needs to be sent for a path.
+    ///
+    /// Stores the next_seq number for the blocked path. This number can be "outdated" at the time
+    /// of sending when this is a retransmission. This is intentional, as this frame is purely
+    /// informational, and this would preserve this information.
+    pub(super) path_cids_blocked: BTreeMap<PathId, VarInt>,
 
     // Nat traversal data
     /// Addresses to report in `ADD_ADDRESS` frames
@@ -601,14 +635,37 @@ pub struct Retransmits {
     /// Address IDs to remove in `REMOVE_ADDRESS` frames
     pub(super) remove_address: BTreeSet<RemoveAddress>,
     /// Round and local addresses to advertise in `REACH_OUT` frames
-    pub(super) reach_out: Option<(VarInt, FxHashSet<(IpAddr, u16)>)>,
+    pub(super) reach_out: PendingReachOutFrames,
 }
 
 impl Retransmits {
+    /// Queue connection IDs retired on `path_id` for retransmission, bounding how many can be
+    /// queued at once.
+    pub(super) fn retire_cids(
+        &mut self,
+        path_id: PathId,
+        seqs: Range<u64>,
+    ) -> Result<(), TransportError> {
+        /// Ensure `retire_cids` cannot grow without bound. Limit is somewhat arbitrary but very
+        /// permissive.
+        const MAX_PENDING_RETIRED_CIDS: u64 = CidQueue::LEN as u64 * 10;
+        // We don't bother counting in-flight frames because those are bounded by congestion
+        // control.
+        let num = seqs.end.saturating_sub(seqs.start);
+        if (self.retire_cids.len() as u64).saturating_add(num) > MAX_PENDING_RETIRED_CIDS {
+            return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(
+                "queued too many retired CIDs",
+            ));
+        }
+        self.retire_cids.extend(seqs.map(|seq| (path_id, seq)));
+        Ok(())
+    }
+
     pub(super) fn is_empty(&self, streams: &StreamsState) -> bool {
         let Self {
             max_data,
             max_stream_id,
+            streams_blocked,
             reset_stream,
             stop_sending,
             max_stream_data,
@@ -617,7 +674,6 @@ impl Retransmits {
             retire_cids,
             ack_frequency,
             handshake_done,
-            observed_addr,
             max_path_id,
             paths_blocked,
             new_tokens,
@@ -630,6 +686,7 @@ impl Retransmits {
         } = &self;
         !max_data
             && !max_stream_id.iter().any(|x| *x)
+            && !streams_blocked.iter().any(|x| *x)
             && reset_stream.is_empty()
             && stop_sending.is_empty()
             && max_stream_data
@@ -640,24 +697,24 @@ impl Retransmits {
             && retire_cids.is_empty()
             && !ack_frequency
             && !handshake_done
-            && !observed_addr
             && !max_path_id
-            && !paths_blocked
+            && paths_blocked.is_none()
             && new_tokens.is_empty()
             && path_abandon.is_empty()
             && path_status.is_empty()
             && path_cids_blocked.is_empty()
             && add_address.is_empty()
             && remove_address.is_empty()
-            && reach_out.is_none()
+            && reach_out.is_empty()
     }
 }
 
-impl ::std::ops::BitOrAssign for Retransmits {
+impl ::core::ops::BitOrAssign for Retransmits {
     fn bitor_assign(&mut self, rhs: Self) {
         let Self {
             max_data,
             max_stream_id,
+            streams_blocked,
             reset_stream,
             stop_sending,
             max_stream_data,
@@ -666,7 +723,6 @@ impl ::std::ops::BitOrAssign for Retransmits {
             retire_cids,
             ack_frequency,
             handshake_done,
-            observed_addr,
             max_path_id,
             paths_blocked,
             new_tokens,
@@ -675,7 +731,7 @@ impl ::std::ops::BitOrAssign for Retransmits {
             mut path_cids_blocked,
             add_address,
             remove_address,
-            reach_out,
+            mut reach_out,
         } = rhs;
 
         // We reduce in-stream head-of-line blocking by queueing retransmits before other data for
@@ -683,6 +739,7 @@ impl ::std::ops::BitOrAssign for Retransmits {
         self.max_data |= max_data;
         for dir in Dir::iter() {
             self.max_stream_id[dir as usize] |= max_stream_id[dir as usize];
+            self.streams_blocked[dir as usize] |= streams_blocked[dir as usize];
         }
         self.reset_stream.extend_from_slice(&reset_stream);
         self.stop_sending.extend_from_slice(&stop_sending);
@@ -694,35 +751,19 @@ impl ::std::ops::BitOrAssign for Retransmits {
         self.retire_cids.extend(retire_cids);
         self.ack_frequency |= ack_frequency;
         self.handshake_done |= handshake_done;
-        self.observed_addr |= observed_addr;
         self.max_path_id |= max_path_id;
-        self.paths_blocked |= paths_blocked;
+        self.paths_blocked = cmp::max(self.paths_blocked, paths_blocked);
         self.new_tokens.extend_from_slice(&new_tokens);
         self.path_abandon.append(&mut path_abandon);
         self.path_status.append(&mut path_status);
         self.path_cids_blocked.append(&mut path_cids_blocked);
         self.add_address.extend(add_address.iter().copied());
         self.remove_address.extend(remove_address.iter().copied());
-        if let Some((rhs_round, rhs_addrs)) = reach_out {
-            match self.reach_out.as_mut() {
-                // Use RHS if there is no recorded round.
-                None => self.reach_out = Some((rhs_round, rhs_addrs)),
-                // Use RHS if newer.
-                Some((lhs_round, _lhs_addrs)) if rhs_round > *lhs_round => {
-                    self.reach_out = Some((rhs_round, rhs_addrs));
-                }
-                // If both rounds are the same, merge them.
-                Some((lhs_round, lhs_addrs)) if rhs_round == *lhs_round => {
-                    lhs_addrs.extend(rhs_addrs);
-                }
-                // LHS round is newer, ignore RHS
-                Some(_) => {}
-            }
-        }
+        self.reach_out.append(&mut reach_out);
     }
 }
 
-impl ::std::ops::BitOrAssign<ThinRetransmits> for Retransmits {
+impl ::core::ops::BitOrAssign<ThinRetransmits> for Retransmits {
     fn bitor_assign(&mut self, rhs: ThinRetransmits) {
         let ThinRetransmits { retransmits } = rhs;
         if let Some(retransmits) = retransmits {
@@ -731,7 +772,7 @@ impl ::std::ops::BitOrAssign<ThinRetransmits> for Retransmits {
     }
 }
 
-impl ::std::iter::FromIterator<Self> for Retransmits {
+impl ::core::iter::FromIterator<Self> for Retransmits {
     fn from_iter<T>(iter: T) -> Self
     where
         T: IntoIterator<Item = Self>,
@@ -741,6 +782,120 @@ impl ::std::iter::FromIterator<Self> for Retransmits {
             result |= packet;
         }
         result
+    }
+}
+
+/// The queue of new CIDs to be transmitted to the peer.
+///
+/// This queue is always sorted, so that popping off the last item is always the lowest
+/// sequence number of the lowest path ID. Which is the CID you want to be issued next.
+///
+/// This is but a newtype over a `Vec` to enforce the sorted invariant.
+#[derive(Clone, Debug, Default)]
+pub(super) struct PendingNewCids {
+    /// The CIDs themselves.
+    cids: Vec<IssuedCid>,
+    /// Whether [`Self::cids`] is sorted or not.
+    sorted: bool,
+}
+
+impl PendingNewCids {
+    /// Inserts an issued CID into the queue.
+    pub(super) fn push(&mut self, cid: IssuedCid) {
+        self.cids.push(cid);
+        self.sorted = false;
+    }
+
+    /// Pops the next issued CID to transmit from the queue.
+    pub(super) fn pop(&mut self) -> Option<IssuedCid> {
+        if !mem::replace(&mut self.sorted, true) {
+            self.cids
+                .sort_by_key(|cid| cmp::Reverse((cid.path_id, cid.sequence)));
+        }
+        self.cids.pop()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.cids.is_empty()
+    }
+
+    pub(super) fn extend(&mut self, other: &Self) {
+        self.cids.extend(&other.cids);
+        self.sorted = false;
+    }
+
+    pub(super) fn retain<F>(&mut self, f: F)
+    where
+        F: FnMut(&IssuedCid) -> bool,
+    {
+        self.cids.retain(f);
+    }
+}
+
+/// Logically a Vec of REACH_OUT frames queued for transmit.
+///
+/// This keeps track of the highest round ID and automatically drops frames with a lower
+/// round ID.
+///
+/// The API is directly modelled on [`Vec`].
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PendingReachOutFrames {
+    /// The round ID of the REACH_OUT frames currently pending.
+    round: VarInt,
+    /// The REACH_OUT frames, always all having the same round ID.
+    frames: Vec<frame::ReachOut>,
+}
+
+impl PendingReachOutFrames {
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, frame: frame::ReachOut) {
+        if frame.round < self.round {
+            return;
+        } else if frame.round > self.round {
+            self.round = frame.round;
+            self.frames.clear();
+        }
+        self.frames.push(frame);
+    }
+
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        if other.round < self.round {
+            other.frames.clear();
+            return;
+        } else if other.round > self.round {
+            self.round = other.round;
+            self.frames.clear();
+        }
+        self.frames.append(&mut other.frames);
+    }
+
+    pub(crate) fn pop_if(
+        &mut self,
+        predicate: impl FnOnce(&mut frame::ReachOut) -> bool,
+    ) -> Option<frame::ReachOut> {
+        self.frames.pop_if(predicate)
+    }
+}
+
+impl FromIterator<frame::ReachOut> for PendingReachOutFrames {
+    fn from_iter<T: IntoIterator<Item = frame::ReachOut>>(iter: T) -> Self {
+        let iter = iter.into_iter();
+        let size_hint = iter.size_hint();
+        let mut this = Self {
+            round: Default::default(),
+            frames: Vec::with_capacity(size_hint.1.unwrap_or(size_hint.0)),
+        };
+        for frame in iter {
+            this.push(frame);
+        }
+        this
     }
 }
 
@@ -798,15 +953,6 @@ pub(super) struct Dedup {
     next: u64,
 }
 
-/// Inner bitfield type.
-///
-/// Because QUIC never reuses packet numbers, this only needs to be large enough to deal with
-/// packets that are reordered but still delivered in a timely manner.
-type Window = u128;
-
-/// Number of packets tracked by `Dedup`.
-const WINDOW_SIZE: u64 = 1 + mem::size_of::<Window>() as u64 * 8;
-
 impl Dedup {
     /// Construct an empty window positioned at the start.
     #[cfg(test)]
@@ -854,7 +1000,7 @@ impl Dedup {
     fn smallest_missing_in_interval(&self, lower_bound: u64, upper_bound: u64) -> Option<u64> {
         debug_assert!(lower_bound <= upper_bound);
         debug_assert!(upper_bound <= self.highest());
-        const BITFIELD_SIZE: u64 = (mem::size_of::<Window>() * 8) as u64;
+        const BITFIELD_SIZE: u64 = Window::BITS as u64;
 
         // Since we already know the packets at the boundaries have been received, we only need to
         // check those in between them (this removes the necessity of extra logic to deal with the
@@ -910,21 +1056,43 @@ impl Dedup {
     }
 }
 
+/// Inner bitfield type.
+///
+/// Because QUIC never reuses packet numbers, this only needs to be large enough to deal with
+/// packets that are reordered but still delivered in a timely manner.
+type Window = u128;
+
+/// Number of packets tracked by `Dedup`.
+const WINDOW_SIZE: u64 = 1 + size_of::<Window>() as u64 * 8;
 /// Indicates which data is available for sending
+///
+/// This applies to a particular space ID that was queried and all refers to on-path data.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct SendableFrames {
-    /// Whether there ACK frames to send, these are not ack-eliciting
+    /// Whether there are ACK frames to send, these are not ack-eliciting.
     pub(super) acks: bool,
-    /// Whether there are any other frames to send, these are ack-eliciting
-    pub(super) other: bool,
-    /// Whether there is a CONNECTION_CLOSE to send, this is not ack-eliciting
+    /// Whether there is a CONNECTION_CLOSE to send, this is not ack-eliciting.
     pub(super) close: bool,
-    /// Whether there are frames to send, which can only be sent on the path queried
+    /// Whether there are any probing frames to send on this specific space.
     ///
-    /// These are ack-eliciting, and a subset of [`SendableFrames::other`].  This is useful
-    /// for QUIC-MULTIPATH, which may desire not to send any frames on a backup path, which
-    /// can also be sent on an active path.
-    pub(super) path_exclusive: bool,
+    /// A space here in the sense of a QUIC Multipath packet number space: `Initial`,
+    /// `Handshake` and all `Data(PathId)` spaces.
+    ///
+    /// These frames are allowed to be sent on un-validated paths, e.g. PATH_CHALLENGE and
+    /// PATH_RESPONSE. These are ACK-eliciting.
+    ///
+    /// See [`Self::space_specific`] for frames that need to be sent on a validated space.
+    pub(super) probing_frames: bool,
+    /// Whether there are any frames that must be sent on this specific space if validated.
+    ///
+    /// A space here in the sense of a QUIC Multipath packet number space: `Initial`,
+    /// `Handshake` and all `Data(PathId)` spaces.
+    ///
+    /// These are ack-eliciting. Some frames are scheduled per path, e.g. PING,
+    /// IMMEDIATE_ACK. But also STREAM frames for streams that are sticky to a path.
+    pub(super) space_specific: bool,
+    /// Whether there are any other frames to send, these are ack-eliciting.
+    pub(super) other: bool,
 }
 
 impl SendableFrames {
@@ -932,36 +1100,57 @@ impl SendableFrames {
     pub(super) fn empty() -> Self {
         Self {
             acks: false,
-            other: false,
             close: false,
-            path_exclusive: false,
+            probing_frames: false,
+            space_specific: false,
+            other: false,
         }
     }
 
-    /// Whether no data is sendable
+    /// Whether an ack-eliciting packet will be sent.
+    pub(super) fn is_ack_eliciting(&self) -> bool {
+        let Self {
+            acks: _,
+            close,
+            probing_frames,
+            space_specific,
+            other,
+        } = *self;
+        if close {
+            // No ack-eliciting frames are included with a CONNECTION_CLOSE, only acks.
+            return false;
+        }
+        probing_frames || space_specific || other
+    }
+
+    /// Whether no data is sendable.
     pub(super) fn is_empty(&self) -> bool {
         let Self {
             acks,
-            other,
             close,
-            path_exclusive,
+            probing_frames,
+            space_specific,
+            other,
         } = *self;
-        !acks && !other && !close && !path_exclusive
+        !acks && !close && !probing_frames && !space_specific && !other
     }
 }
 
-impl ::std::ops::BitOrAssign for SendableFrames {
+impl ::core::ops::BitOrAssign for SendableFrames {
     fn bitor_assign(&mut self, rhs: Self) {
         let Self {
             acks,
-            other,
             close,
-            path_exclusive,
+            probing_frames,
+            space_specific,
+            other,
         } = rhs;
+
         self.acks |= acks;
-        self.other |= other;
         self.close |= close;
-        self.path_exclusive |= path_exclusive;
+        self.probing_frames |= probing_frames;
+        self.space_specific |= space_specific;
+        self.other |= other;
     }
 }
 
@@ -984,7 +1173,8 @@ pub(super) struct PendingAcks {
     ///
     /// * `0`: no special action is taken
     /// * `1`: an ACK is immediately sent if it is out-of-order according to RFC 9000
-    /// * `>1`: an ACK is immediately sent if it is out-of-order according to the ACK frequency draft
+    /// * `>1`: an ACK is immediately sent if it is out-of-order according to the ACK frequency
+    ///   draft
     reordering_threshold: u64,
     /// The earliest ack-eliciting packet since the last ACK was sent, used to calculate the moment
     /// upon which `max_ack_delay` elapses
@@ -1163,7 +1353,7 @@ impl PendingAcks {
             self.largest_packet = Some((packet, now));
         }
 
-        if self.ranges.len() > MAX_ACK_BLOCKS {
+        if self.ranges.range_count() > MAX_ACK_BLOCKS {
             self.ranges.pop_min();
         }
     }
@@ -1221,7 +1411,7 @@ pub(super) struct PacketNumberFilter {
 }
 
 impl PacketNumberFilter {
-    pub(super) fn new(rng: &mut (impl Rng + ?Sized)) -> Self {
+    pub(super) fn new(rng: &mut (impl CryptoRng + ?Sized)) -> Self {
         // First skipped PN is in 0..64
         let exponent = 6;
         Self {
@@ -1241,7 +1431,7 @@ impl PacketNumberFilter {
     }
 
     /// Whether to use the provided packet number (false) or to skip it (true)
-    pub(super) fn skip_pn(&mut self, n: u64, rng: &mut (impl Rng + ?Sized)) -> bool {
+    pub(super) fn skip_pn(&mut self, n: u64, rng: &mut (impl CryptoRng + ?Sized)) -> bool {
         if n != self.next_skipped_packet_number {
             return false;
         }
@@ -1262,6 +1452,14 @@ const MAX_ACK_BLOCKS: usize = 64;
 
 #[cfg(test)]
 mod test {
+    use alloc::vec;
+
+    use rand::Rng;
+    use rand::seq::SliceRandom;
+
+    use crate::token::ResetToken;
+    use crate::{ConnectionIdGenerator, RandomConnectionIdGenerator};
+
     use super::*;
 
     #[test]
@@ -1453,64 +1651,58 @@ mod test {
     fn sent_packet_size() {
         // The tracking state of sent packets should be minimal, and not grow
         // over time.
-        assert!(std::mem::size_of::<SentPacket>() <= 128);
+        assert!(size_of::<SentPacket>() <= 128);
     }
 
-    fn mk_ack_eliciting(now: std::time::Instant) -> SentPacket {
-        SentPacket {
-            path_generation: 0,
-            time_sent: now,
-            size: 1200,
-            ack_eliciting: true,
-            largest_acked: Default::default(),
-            retransmits: Default::default(),
-            stream_frames: Default::default(),
-        }
-    }
-
-    // hop fork: `forget_oldest_sent_packet` must advance the buffer's pinned lower
-    // bound (the root of the multipath black-hole leak), not just drop a slot.
     #[test]
-    fn forget_oldest_sent_packet_advances_lower_bound() {
-        let now = std::time::Instant::now();
-        let mut space = PacketNumberSpace::new_deterministic(now, SpaceId::Data);
-        for pn in 0..5u64 {
-            space.sent(pn, mk_ack_eliciting(now));
-        }
-        assert_eq!(space.sent_packets_span(), 4); // span over [0, 4]
+    fn pending_new_cids() {
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+        use aws_lc_rs::hmac;
+        #[cfg(feature = "ring")]
+        use ring::hmac;
 
-        // ACK-draining a middle packet leaves the lower bound pinned at 0, so the
-        // span — and thus the backing buffer — does not shrink. This is the leak.
-        space.take(2);
-        assert_eq!(space.sent_packets_span(), 4);
+        let mut cid_generator = RandomConnectionIdGenerator::new(8);
+        let mut reset_key = [0; 64];
+        rand::rng().fill_bytes(&mut reset_key);
+        let hmac = hmac::Key::new(hmac::HMAC_SHA256, &reset_key);
 
-        // Forgetting the oldest advances the lower bound to 1 and shrinks the span.
-        assert!(space.forget_oldest_sent_packet().unwrap().ack_eliciting);
-        assert_eq!(space.sent_packets_span(), 3); // span over [1, 4]
+        let cid_a = cid_generator.generate_cid();
+        let a = IssuedCid {
+            path_id: PathId::ZERO,
+            sequence: 1,
+            id: cid_a,
+            reset_token: ResetToken::new(&hmac, cid_a),
+        };
+        let cid_b = cid_generator.generate_cid();
+        let b = IssuedCid {
+            path_id: PathId::ZERO,
+            sequence: 2,
+            id: cid_b,
+            reset_token: ResetToken::new(&hmac, cid_b),
+        };
+        let cid_c = cid_generator.generate_cid();
+        let c = IssuedCid {
+            path_id: PathId(1),
+            sequence: 1,
+            id: cid_c,
+            reset_token: ResetToken::new(&hmac, cid_c),
+        };
 
-        for pn in 1..5u64 {
-            let _ = space.take(pn);
-        }
-        assert_eq!(space.sent_packets_span(), 0);
-        assert!(space.forget_oldest_sent_packet().is_none());
-    }
+        let mut pending_cids = PendingNewCids::default();
 
-    // hop fork: a path that never ACKs (the black-hole case) must not grow
-    // `sent_packets` without bound. Emulates `PathData::sent`'s cap enforcement.
-    #[test]
-    fn sent_packets_span_is_bounded_by_eviction() {
-        let now = std::time::Instant::now();
-        let mut space = PacketNumberSpace::new_deterministic(now, SpaceId::Data);
-        const CAP: u64 = 16;
-        for pn in 0..10_000u64 {
-            space.sent(pn, mk_ack_eliciting(now)); // never ACKed
-            while space.sent_packets_span() > CAP {
-                assert!(space.forget_oldest_sent_packet().is_some());
+        for _ in 0..9 {
+            // Push CIDs in a random order
+            let mut input = vec![a, b, c];
+            input.shuffle(&mut rand::rng());
+            for cid in input {
+                pending_cids.push(cid);
             }
-            assert!(
-                space.sent_packets_span() <= CAP,
-                "sent_packets span grew unbounded at pn {pn}"
-            );
+
+            // Pop order is always the same
+            assert_eq!(pending_cids.pop().map(|i| i.id), Some(a.id));
+            assert_eq!(pending_cids.pop().map(|i| i.id), Some(b.id));
+            assert_eq!(pending_cids.pop().map(|i| i.id), Some(c.id));
+            assert!(pending_cids.pop().is_none());
         }
     }
 }

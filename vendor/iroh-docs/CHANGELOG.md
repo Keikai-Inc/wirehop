@@ -2,6 +2,50 @@
 
 All notable changes to iroh-docs will be documented in this file.
 
+## [0.101.0](https://github.com/n0-computer/iroh-docs/compare/v0.100.0..0.101.0) - 2026-06-15
+
+### 🐛 Bug Fixes
+
+- *(store)* Migrate redb 2.x tuple tables on open ([#105](https://github.com/n0-computer/iroh-docs/issues/105)) - ([fc89461](https://github.com/n0-computer/iroh-docs/commit/fc894617c449a99580bd2a87a5f55d2fecd21d0f))
+
+### Deps
+
+- Update iroh to 1.0, iroh-blobs to 0.103, iroh-gossip to 0.101 ([#107](https://github.com/n0-computer/iroh-docs/issues/107)) - ([abb3594](https://github.com/n0-computer/iroh-docs/commit/abb3594a23c5e0622a89af067e8bcbe5e384a164))
+
+## [0.100.0](https://github.com/n0-computer/iroh-docs/compare/v0.99.1..0.100.0) - 2026-05-27
+
+### ⛰️  Features
+
+- [**breaking**] Update to iroh@1.0.0-rc.1 ([#103](https://github.com/n0-computer/iroh-docs/issues/103)) - ([aa81fba](https://github.com/n0-computer/iroh-docs/commit/aa81fbae0f6722d28379a53c933e0c356a58f4b0))
+
+### 🚜 Refactor
+
+- [**breaking**] Complete ed25519_dalek to iroh-base public API migration ([#102](https://github.com/n0-computer/iroh-docs/issues/102)) - ([14ab6a6](https://github.com/n0-computer/iroh-docs/commit/14ab6a687a950e7ad29bffa17891cbb7c6347d4d))
+
+## [0.99.1](https://github.com/n0-computer/iroh-docs/compare/v0.99.0..0.99.1) - 2026-05-26
+
+### 🐛 Bug Fixes
+
+- *(sync)* Wrap EntrySignature in iroh::Signature and lock wire format ([#101](https://github.com/n0-computer/iroh-docs/issues/101)) - ([466e541](https://github.com/n0-computer/iroh-docs/commit/466e541202ae2580dec9871c1a8c7b9edd8848ce))
+
+## [0.99.0](https://github.com/n0-computer/iroh-docs/compare/v0.98.0..0.99.0) - 2026-05-08
+
+### ⛰️  Features
+
+- *(sync)* Short-hex Debug for peer from ([#98](https://github.com/n0-computer/iroh-docs/issues/98)) - ([1f88013](https://github.com/n0-computer/iroh-docs/commit/1f880135c27e4c95f705f8338d41650af14646ef))
+- [**breaking**] Update to latest 1.0.0-rc.0 deps and redb@4 ([#100](https://github.com/n0-computer/iroh-docs/issues/100)) - ([d4092bf](https://github.com/n0-computer/iroh-docs/commit/d4092bf82a1535ae34e013d89e2670bf4de6ecc3))
+
+### 🐛 Bug Fixes
+
+- *(actor)* Drain Actor::tasks JoinSet in run_async ([#96](https://github.com/n0-computer/iroh-docs/issues/96)) - ([b4f985d](https://github.com/n0-computer/iroh-docs/commit/b4f985d20567be85fead51101520a0320c68b79e))
+- *(sync)* Use microseconds for MAX_TIMESTAMP_FUTURE_SHIFT ([#99](https://github.com/n0-computer/iroh-docs/issues/99)) - ([8e3f2ba](https://github.com/n0-computer/iroh-docs/commit/8e3f2ba4064e0d5aac0d4de3065f889db1211240))
+
+## [0.98.0](https://github.com/n0-computer/iroh-docs/compare/v0.97.0..0.98.0) - 2026-04-20
+
+### ⛰️  Features
+
+- [**breaking**] Update to iroh@0.98n, iroh-gossip@0.98, iroh-blobs@0.100 ([#95](https://github.com/n0-computer/iroh-docs/issues/95)) - ([e03aa6f](https://github.com/n0-computer/iroh-docs/commit/e03aa6fb4aef36d294a94bfa7e80821b245a0184))
+
 ## [0.97.0](https://github.com/n0-computer/iroh-docs/compare/v0.96.0..0.97.0) - 2026-03-17
 
 ### ⛰️  Features

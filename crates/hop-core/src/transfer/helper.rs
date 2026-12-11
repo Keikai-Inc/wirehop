@@ -33,6 +33,7 @@ const HELPER_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 ///   QUIC recv → child stdin (data from client)
 ///   child stdout → QUIC send (data/acks from helper)
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 pub async fn proxy_via_helper(
     quic_send: &mut (impl tokio::io::AsyncWrite + Unpin + Send),
     quic_recv: &mut (impl tokio::io::AsyncRead + Unpin + Send),
@@ -40,6 +41,8 @@ pub async fn proxy_via_helper(
     username: &str,
     params: &NegotiatedParams,
     mode: &str,
+    extra_args: &[String],
+    stdin_prelude: &[u8],
 ) -> Result<()> {
     let exe = std::env::current_exe().context("cannot determine hop executable path")?;
 
@@ -65,6 +68,7 @@ pub async fn proxy_via_helper(
     // expects. Defaults to 1 if absent, keeping an older helper binary safe.
     helper_args.push("--features-version".to_string());
     helper_args.push(params.features_version.to_string());
+    helper_args.extend(extra_args.iter().cloned());
 
     // Acquire the helper's I/O. When this worker is unprivileged (privsep), it
     // can't switch users, so the root monitor spawns the helper (`SpawnHelper`)
@@ -72,7 +76,7 @@ pub async fn proxy_via_helper(
     let via_monitor =
         !crate::unix_user::is_running_as_root() && crate::privsep::is_privsep_worker();
 
-    let child_stdin: Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+    let mut child_stdin: Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
     let child_stdout: Box<dyn tokio::io::AsyncRead + Unpin + Send>;
     let mut exit: HelperExit;
     let child_pid;
@@ -136,6 +140,13 @@ pub async fn proxy_via_helper(
         child_stdin = Box::new(child.stdin.take().context("no child stdin")?);
         child_stdout = Box::new(child.stdout.take().context("no child stdout")?);
         exit = HelperExit::Child(child);
+    }
+
+    // Messages the parent already consumed from the client (the transfer
+    // options) are replayed first, so the helper sees the same stream.
+    if !stdin_prelude.is_empty() {
+        use tokio::io::AsyncWriteExt;
+        child_stdin.write_all(stdin_prelude).await.context("writing helper prelude")?;
     }
 
     // Monotonic counter bumped on every successful read or write in either
@@ -303,12 +314,14 @@ impl tokio::io::AsyncRead for ActivityStdin {
 
 /// Entry point for the `__transfer-helper` child process.
 ///
-/// Dispatches to the appropriate transfer function based on `mode`.
-/// stdin/stdout are the IPC pipes to the parent daemon.
+/// Runs the same `serve_*` flow the daemon runs in-process, over stdin/stdout
+/// (the IPC pipes to the parent daemon). At features version >= 3 the first
+/// message on stdin is the client's transfer options, replayed by the parent.
 pub async fn run_transfer_helper(
     mode: &str,
     dest: &Path,
     params: NegotiatedParams,
+    dry_run: bool,
 ) -> Result<()> {
     let activity = Arc::new(AtomicU64::new(0));
     let stdin_inner = ActivityStdin {
@@ -333,201 +346,35 @@ pub async fn run_transfer_helper(
         std::process::exit(2);
     });
 
+    let params = if params.has_options_msg() {
+        let opts = super::read_options(&mut stdin).await?;
+        params.with_options(opts)
+    } else {
+        params
+    };
+
     match mode {
         "receive" => {
-            super::receiver::receive_files(&mut stdout, &mut stdin, dest, &progress, &params).await?;
-            crate::proto::write_message(&mut stdout, &crate::proto::TransferMsg::Done).await?;
+            super::serve_receive(&mut stdout, &mut stdin, dest, &progress, &params).await?;
         }
         "send" | "send-recursive" => {
             let recursive = mode == "send-recursive";
-
-            // Explicit metadata() so the caller sees the real errno
-            // (ENOENT vs EACCES vs EPERM) instead of the misleading
-            // "source path does not exist" that `is_file()`/`is_dir()`
-            // would produce by swallowing every error into `false`.
-            let metadata = std::fs::metadata(dest)
-                .with_context(|| format!("cannot access source path: {}", dest.display()))?;
-
-            let entries = if metadata.is_file() {
-                let file_name = dest.file_name().unwrap_or_default().to_string_lossy().to_string();
-                vec![crate::proto::FileEntry {
-                    path: file_name,
-                    size: metadata.len(),
-                    mtime: metadata.modified()
-                        .unwrap_or(std::time::UNIX_EPOCH)
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                    mode: super::listing::file_mode_from_metadata(&metadata),
-                    is_dir: false,
-                    is_symlink: false,
-                    symlink_target: None,
-                    content_hash: None,
-                }]
-            } else if metadata.is_dir() {
-                if !recursive {
-                    bail!("source is a directory; use -r for recursive copy");
-                }
-                super::listing::walk_directory(dest)?
-            } else {
-                bail!("source is not a regular file or directory: {}", dest.display());
-            };
-
-            let base_dir = if metadata.is_file() { dest.parent().unwrap_or(dest) } else { dest };
-
-            super::sender::send_files(&mut stdout, base_dir, &entries, &progress, &params).await?;
-            // Read one ack per entry sent (files + dirs + symlinks)
-            let ack_count = entries.len();
-            for _ in 0..ack_count {
-                let _ack: crate::proto::TransferMsg = crate::proto::read_message(&mut stdin).await?;
-            }
-            // Signal end of transfer — client reads until Done
-            crate::proto::write_message(&mut stdout, &crate::proto::TransferMsg::Done).await?;
+            super::serve_send(&mut stdout, &mut stdin, dest, recursive, &progress, &params).await?;
         }
-        "sync-receive" => {
-            // Full sync protocol: send our listing, read plan, receive files
-            use crate::proto::{TransferMsg, DELTA_MIN_FILE_SIZE};
-
-            // 1. Walk destination and send listing to client
-            let dest_entries = if dest.is_dir() {
-                super::listing::walk_directory(dest)?
+        "sync-receive" | "sync-receive-delete" => {
+            let params = if mode == "sync-receive-delete" {
+                let mut opts = (*params.opts).clone();
+                opts.allow_delete = true;
+                params.with_options(opts)
             } else {
-                Vec::new()
+                params
             };
-            super::write_file_list(&mut stdout, dest_entries, params.chunked_listing()).await?;
-            tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
-
-            // 2. Read client's transfer plan
-            let (files_to_send, _files_to_delete, dry_run) =
-                super::read_transfer_plan(&mut stdin).await?;
-
-            if dry_run {
-                crate::proto::write_message(&mut stdout, &TransferMsg::PlanAck { proceed: true }).await?;
-                crate::proto::write_message(&mut stdout, &TransferMsg::Done).await?;
-                tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
-                return Ok(());
-            }
-
-            crate::proto::write_message(&mut stdout, &TransferMsg::PlanAck { proceed: true }).await?;
-            tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
-
-            // 3. Compute delta candidates
-            let delta_candidates: std::collections::HashSet<String> = files_to_send
-                .iter()
-                .filter(|f| {
-                    !f.is_dir && !f.is_symlink
-                        && f.size >= DELTA_MIN_FILE_SIZE
-                        && dest.join(&f.path).exists()
-                        && dest.join(&f.path).metadata()
-                            .map(|m| m.len() >= DELTA_MIN_FILE_SIZE)
-                            .unwrap_or(false)
-                })
-                .map(|f| f.path.clone())
-                .collect();
-
-            // 4. Receive files
-            if !delta_candidates.is_empty() {
-                super::receiver::receive_files_with_delta(
-                    &mut stdout, &mut stdin, dest, &delta_candidates, &files_to_send, &progress, &params,
-                ).await?;
-            } else {
-                super::receiver::receive_files(&mut stdout, &mut stdin, dest, &progress, &params).await?;
-            }
-            crate::proto::write_message(&mut stdout, &TransferMsg::Done).await?;
+            super::serve_sync_receive(&mut stdout, &mut stdin, dest, &progress, &params).await?;
         }
         "sync-send" | "sync-send-delete" => {
-            use crate::proto::{TransferMsg, FileEntry};
-
-            let delete_extraneous = mode == "sync-send-delete";
-
-            // 1. Read client's file list
-            let client_entries = super::read_file_list(&mut stdin).await?;
-
-            // 2. Walk source and compute plan. Explicit metadata() so the
-            // caller sees the real errno rather than the misleading
-            // "source path does not exist" that comes from
-            // is_file()/is_dir() swallowing every error into false.
-            let metadata = std::fs::metadata(dest)
-                .with_context(|| format!("cannot access source path: {}", dest.display()))?;
-            let (source_entries, base_dir) = if metadata.is_dir() {
-                (super::listing::walk_directory(dest)?, dest.to_path_buf())
-            } else if metadata.is_file() {
-                let file_name = dest.file_name().unwrap_or_default().to_string_lossy().to_string();
-                let entry = FileEntry {
-                    path: file_name,
-                    size: metadata.len(),
-                    mtime: metadata.modified()
-                        .unwrap_or(std::time::UNIX_EPOCH)
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                    mode: super::listing::file_mode_from_metadata(&metadata),
-                    is_dir: false,
-                    is_symlink: false,
-                    symlink_target: None,
-                    content_hash: None,
-                };
-                (vec![entry], dest.parent().unwrap_or(dest).to_path_buf())
-            } else {
-                bail!("source is not a regular file or directory: {}", dest.display());
-            };
-
-            let plan = super::listing::compute_sync_plan(&source_entries, &client_entries, delete_extraneous);
-
-            // 3. Send plan
-            super::write_transfer_plan(
-                &mut stdout,
-                plan.files_to_send.clone(),
-                plan.files_to_delete.clone(),
-                false,
-                params.chunked_listing(),
-            )
-            .await?;
-            tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
-
-            // 4. Read PlanAck
-            let ack_msg: TransferMsg = crate::proto::read_message(&mut stdin).await?;
-            match ack_msg {
-                TransferMsg::PlanAck { proceed: true } => {}
-                TransferMsg::PlanAck { proceed: false } => {
-                    crate::proto::write_message(&mut stdout, &TransferMsg::Done).await?;
-                    tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
-                    return Ok(());
-                }
-                other => bail!("expected PlanAck, got: {other:?}"),
-            }
-
-            // 5. Send files
-            let files_to_send = plan.files_to_send;
-            let delta_set: std::collections::HashSet<String> = plan.delta_candidates.into_iter().collect();
-
-            if !delta_set.is_empty() {
-                super::sender::send_files_with_delta(
-                    &mut stdout, &mut stdin, &base_dir, &files_to_send, &delta_set, &progress, &params,
-                ).await?;
-            } else {
-                super::sender::send_files(&mut stdout, &base_dir, &files_to_send, &progress, &params).await?;
-            }
-
-            // 6. Send deletes
-            super::sender::send_deletes(&mut stdout, &plan.files_to_delete, &progress).await?;
-
-            // 7. Send Done
-            crate::proto::write_message(&mut stdout, &TransferMsg::Done).await?;
-            tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
-
-            // 8. Read acks
-            let total_acks = files_to_send.len() + plan.files_to_delete.len();
-            for _ in 0..total_acks {
-                let _ack: TransferMsg = crate::proto::read_message(&mut stdin).await?;
-            }
-
-            // 9. Read client's Done
-            let done_msg: TransferMsg = crate::proto::read_message(&mut stdin).await?;
-            match done_msg {
-                TransferMsg::Done => {}
-                other => tracing::warn!("expected Done from client, got: {other:?}"),
-            }
+            let delete = mode == "sync-send-delete";
+            super::serve_sync_send(&mut stdout, &mut stdin, dest, delete, dry_run, &progress, &params)
+                .await?;
         }
         other => bail!("unknown transfer helper mode: {other}"),
     }

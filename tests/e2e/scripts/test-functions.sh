@@ -59,6 +59,15 @@ assert_contains() {
     fi
 }
 
+assert_not_contains() {
+    local haystack="$1"
+    local needle="$2"
+    if echo "$haystack" | grep -qF "$needle"; then
+        echo "Expected output NOT to contain '$needle', got: $haystack"
+        return 1
+    fi
+}
+
 assert_equals() {
     local actual="$1"
     local expected="$2"
@@ -525,6 +534,88 @@ test_sync_pull() {
     # Verify the files from sync_push arrived
     assert_contains "$(cat /tmp/e2e-syncpull/a.txt)" "sync-a-updated"
     assert_contains "$(cat /tmp/e2e-syncpull/sub/b.txt)" "sync-b"
+}
+
+# ── rsync/scp parity (transfer options, features v3) ──
+# The e2e daemons run as root with a user-bound peer, so every test below goes
+# through the privsep transfer helper: the options are replayed to it on stdin.
+# Setup scripts are passed as ONE argument with no `sh -c`: hop exec joins its
+# args with spaces and the remote shell runs the result.
+
+test_cp_rename_single_file() {
+    # scp semantics: a single file to a path that is not an existing dir
+    # becomes that file, in both directions.
+    echo "rename-me" > /tmp/e2e-rename-src.txt
+    hop --config "$CONFIG_DIR" exec host-a -- rm -rf /tmp/e2e-renamed.txt 2>&1 || true
+    hop --config "$CONFIG_DIR" cp /tmp/e2e-rename-src.txt host-a:/tmp/e2e-renamed.txt 2>&1
+    local out
+    out=$(hop --config "$CONFIG_DIR" exec host-a -- cat /tmp/e2e-renamed.txt 2>&1)
+    assert_contains "$out" "rename-me"
+
+    rm -rf /tmp/e2e-pulled-as.txt
+    hop --config "$CONFIG_DIR" cp host-a:/tmp/e2e-renamed.txt /tmp/e2e-pulled-as.txt 2>&1
+    [ -f /tmp/e2e-pulled-as.txt ] || { echo "FAIL: pull did not create a file"; return 1; }
+    assert_contains "$(cat /tmp/e2e-pulled-as.txt)" "rename-me"
+}
+
+test_cp_remote_glob() {
+    hop --config "$CONFIG_DIR" exec host-a -- 'rm -rf /tmp/e2e-glob && mkdir -p /tmp/e2e-glob/dir.log && echo a > /tmp/e2e-glob/a.log && echo b > /tmp/e2e-glob/b.txt && echo c > /tmp/e2e-glob/dir.log/c' 2>&1 \
+        || { echo "setup failed"; return 1; }
+    rm -rf /tmp/e2e-globout && mkdir -p /tmp/e2e-globout
+    hop --config "$CONFIG_DIR" cp 'host-a:/tmp/e2e-glob/*.log' /tmp/e2e-globout/ 2>&1
+    [ -f /tmp/e2e-globout/a.log ] || { echo "FAIL: a.log missing"; return 1; }
+    [ ! -e /tmp/e2e-globout/b.txt ] || { echo "FAIL: b.txt should not match"; return 1; }
+    [ ! -e /tmp/e2e-globout/dir.log ] || { echo "FAIL: directories need -r"; return 1; }
+}
+
+test_sync_push_exclude_delete() {
+    rm -rf /tmp/e2e-ex && mkdir -p /tmp/e2e-ex/src /tmp/e2e-ex/target
+    echo "code" > /tmp/e2e-ex/src/main.rs
+    echo "artifact" > /tmp/e2e-ex/target/big.bin
+    echo "noise" > /tmp/e2e-ex/debug.log
+    hop --config "$CONFIG_DIR" exec host-a -- 'rm -rf /tmp/e2e-exdest && mkdir -p /tmp/e2e-exdest/target && echo remote > /tmp/e2e-exdest/target/keep && echo stale > /tmp/e2e-exdest/stale.txt' 2>&1 \
+        || { echo "setup failed"; return 1; }
+
+    hop --config "$CONFIG_DIR" sync --delete --exclude target/ --exclude '*.log' /tmp/e2e-ex/ host-a:/tmp/e2e-exdest 2>&1
+
+    local listing
+    listing=$(hop --config "$CONFIG_DIR" exec host-a -- 'cd /tmp/e2e-exdest && find . | sort' 2>&1)
+    assert_contains "$listing" "./src/main.rs"
+    assert_contains "$listing" "./target/keep"      # excluded => protected from --delete
+    assert_not_contains "$listing" "big.bin"
+    assert_not_contains "$listing" "debug.log"
+    assert_not_contains "$listing" "stale.txt"      # extraneous => deleted
+}
+
+test_sync_pull_filters_and_dry_run() {
+    hop --config "$CONFIG_DIR" exec host-a -- 'rm -rf /tmp/e2e-pf && mkdir -p /tmp/e2e-pf/node_modules/x && echo keep > /tmp/e2e-pf/app.js && echo junk > /tmp/e2e-pf/node_modules/x/i.js && printf "*.tmp\n" > /tmp/e2e-pf/.gitignore && echo t > /tmp/e2e-pf/scratch.tmp' 2>&1 \
+        || { echo "setup failed"; return 1; }
+
+    # Dry run through the privsep helper must transfer nothing.
+    rm -rf /tmp/e2e-pfout && mkdir -p /tmp/e2e-pfout
+    hop --config "$CONFIG_DIR" sync -n host-a:/tmp/e2e-pf/ /tmp/e2e-pfout 2>&1
+    [ -z "$(ls -A /tmp/e2e-pfout)" ] || { echo "FAIL: dry-run pull wrote files: $(ls -A /tmp/e2e-pfout)"; return 1; }
+
+    # Host-side filtering, including a per-directory .gitignore merge.
+    hop --config "$CONFIG_DIR" sync --exclude node_modules --filter ':- .gitignore' host-a:/tmp/e2e-pf/ /tmp/e2e-pfout 2>&1
+    [ -f /tmp/e2e-pfout/app.js ] || { echo "FAIL: app.js missing"; return 1; }
+    [ ! -e /tmp/e2e-pfout/node_modules ] || { echo "FAIL: node_modules not excluded"; return 1; }
+    [ ! -e /tmp/e2e-pfout/scratch.tmp ] || { echo "FAIL: .gitignore not honoured"; return 1; }
+}
+
+test_sync_backup_and_remove_source() {
+    rm -rf /tmp/e2e-bk && mkdir -p /tmp/e2e-bk
+    echo "v2" > /tmp/e2e-bk/conf.txt
+    hop --config "$CONFIG_DIR" exec host-a -- 'rm -rf /tmp/e2e-bkdest && mkdir -p /tmp/e2e-bkdest && echo v1 > /tmp/e2e-bkdest/conf.txt' 2>&1 \
+        || { echo "setup failed"; return 1; }
+
+    hop --config "$CONFIG_DIR" sync --backup-dir .old --remove-source-files /tmp/e2e-bk/ host-a:/tmp/e2e-bkdest 2>&1
+
+    local out
+    out=$(hop --config "$CONFIG_DIR" exec host-a -- cat /tmp/e2e-bkdest/conf.txt /tmp/e2e-bkdest/.old/conf.txt 2>&1)
+    assert_contains "$out" "v2"
+    assert_contains "$out" "v1"
+    [ ! -e /tmp/e2e-bk/conf.txt ] || { echo "FAIL: source not removed after confirmed transfer"; return 1; }
 }
 
 test_cp_ownership() {

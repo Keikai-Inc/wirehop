@@ -335,10 +335,18 @@ where
 /// Record an event — cheap and non-blocking. Dropped if recording is off, the
 /// event is below the configured level, or the channel is somehow gone. Safe to
 /// call from anywhere (sync or async), including before [`init`] (then it's a no-op).
-pub fn record(event: AuditEvent) {
+/// Automatically scrubs secret patterns (`Proxy-Authorization`, Bearer/API tokens,
+/// warren PSKs, private keys) from `detail` and `target` before persisting.
+pub fn record(mut event: AuditEvent) {
     let Some(sink) = SINK.get() else { return };
     if sink.level < event.level() {
         return;
+    }
+    if let Some(ref d) = event.detail {
+        event.detail = Some(crate::pq::scrub_secrets(d));
+    }
+    if let Some(ref t) = event.target {
+        event.target = Some(crate::pq::scrub_secrets(t));
     }
     if sink.tx.try_send(event).is_err() {
         // Full (or the drain died): drop rather than queue without bound. Note

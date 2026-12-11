@@ -962,6 +962,20 @@ pub fn handle_redeem_aggregate_invite(
     secret: &str,
 ) -> AdminResponse {
     use argon2::{Argon2, PasswordHash, PasswordVerifier};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    static AGG_LIMITER: OnceLock<Mutex<hop_invite::AttemptLimiter<String>>> = OnceLock::new();
+    let limiter = AGG_LIMITER.get_or_init(|| Mutex::new(hop_invite::AttemptLimiter::default()));
+    let limiter_key = config_dir.to_string_lossy().into_owned();
+    if let Ok(mut guard) = limiter.lock()
+        && !guard.allow(&limiter_key, Instant::now())
+    {
+        return AdminResponse::Error {
+            message: "rate limit exceeded for aggregate invite redemption; try again later"
+                .to_string(),
+        };
+    }
 
     let mut store = match AggregateInvitesStore::load(config_dir) {
         Ok(s) => s,
@@ -1117,6 +1131,7 @@ mod tests {
             vpn_endpoint: None,
             site_id: None,
             sandbox: SandboxPolicy::default(),
+            ml_dsa_pub: None,
         }
     }
 

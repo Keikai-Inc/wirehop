@@ -15,7 +15,7 @@ async fn node(dir: &Path) -> (DocStack, Router) {
         port: None,
         ..Default::default()
     };
-    let ep = hop_net::bind(iroh::SecretKey::generate(&mut rand::rng()), &opts).await.unwrap();
+    let ep = hop_net::bind(iroh::SecretKey::generate(), &opts).await.unwrap();
     let stack = DocStack::spawn(ep, dir).await.unwrap();
     let router = stack.router().spawn();
     (stack, router)

@@ -1,7 +1,9 @@
+use alloc::string::{String, ToString};
 use bytes::Bytes;
 use tracing::trace;
 
 use crate::frame::Close;
+use crate::shared::EndpointEventInner;
 use crate::{ApplicationClose, ConnectionClose, ConnectionError, TransportError, TransportErrorCode};
 
 #[allow(unreachable_pub)] // fuzzing only
@@ -66,22 +68,31 @@ impl State {
     /// Moves to the drained state.
     ///
     /// Panics if the state was already drained.
-    pub(super) fn move_to_drained(&mut self, error: Option<ConnectionError>) {
-        let (error, is_local) = if let Some(error) = error {
-            (Some(error), false)
+    ///
+    /// Emits the appropriate `Draining` and `Drained` endpoint events into `events`.
+    pub(super) fn move_to_drained(
+        &mut self,
+        error: Option<ConnectionError>,
+        events: &mut impl Extend<EndpointEventInner>,
+    ) {
+        let (error, is_local, was_draining) = if let Some(error) = error {
+            (
+                Some(error),
+                false,
+                matches!(self.inner, InnerState::Draining { .. }),
+            )
         } else {
-            let error = match &mut self.inner {
-                InnerState::Draining { error, .. } => error.take(),
+            let (error, was_draining) = match &mut self.inner {
+                InnerState::Draining { error, .. } => (error.take(), true),
                 InnerState::Drained { .. } => panic!("invalid state transition drained -> drained"),
-                InnerState::Closed { error_read, .. } if *error_read => None,
+                InnerState::Closed { error_read, .. } if *error_read => (None, false),
                 InnerState::Closed { remote_reason, .. } => {
                     let error = match remote_reason.clone().into() {
                         ConnectionError::ConnectionClosed(close) => {
                             if close.error_code == TransportErrorCode::PROTOCOL_VIOLATION {
                                 ConnectionError::TransportError(TransportError::new(
                                     close.error_code,
-                                    std::string::String::from_utf8_lossy(&close.reason[..])
-                                        .to_string(),
+                                    String::from_utf8_lossy(&close.reason[..]).to_string(),
                                 ))
                             } else {
                                 ConnectionError::ConnectionClosed(close)
@@ -89,20 +100,31 @@ impl State {
                         }
                         e => e,
                     };
-                    Some(error)
+                    (Some(error), false)
                 }
-                InnerState::Handshake(_) | InnerState::Established => None,
+                InnerState::Handshake(_) | InnerState::Established => (None, false),
             };
-            (error, self.is_local_close())
+            (error, self.is_local_close(), was_draining)
         };
         self.inner = InnerState::Drained { error, is_local };
         trace!("connection state: drained");
+
+        if !was_draining {
+            events.extend([EndpointEventInner::Draining]);
+        }
+        events.extend([EndpointEventInner::Drained]);
     }
 
     /// Moves to a draining state.
     ///
     /// Panics if the state is already draining or drained.
-    pub(super) fn move_to_draining(&mut self, error: Option<ConnectionError>) {
+    ///
+    /// Emits a `Draining` endpoint event into `events`.
+    pub(super) fn move_to_draining(
+        &mut self,
+        error: Option<ConnectionError>,
+        events: &mut impl Extend<EndpointEventInner>,
+    ) {
         assert!(
             matches!(
                 self.inner,
@@ -132,6 +154,7 @@ impl State {
 
         self.inner = InnerState::Draining { error, is_local };
         trace!("connection state: draining");
+        events.extend([EndpointEventInner::Draining]);
     }
 
     fn is_local_close(&self) -> bool {
@@ -158,6 +181,7 @@ impl State {
     ///
     /// Panics if the state is later than established.
     ///
+    /// [`Connection`]: super::Connection
     /// [`ConnectionLost`]: crate::Event::ConnectionLost
     /// [`Connection::poll`]: super::Connection::poll
     pub(super) fn move_to_closed<R: Into<CloseReason>>(&mut self, reason: R) {
@@ -375,7 +399,8 @@ enum InnerState {
     Established,
     /// See [`StateType::Closed`].
     Closed {
-        /// The reason the remote closed the connection, or the reason we are sending to the remote.
+        /// The reason the remote closed the connection, or the reason we are sending to the
+        /// remote.
         remote_reason: CloseReason,
         /// Set to true if we closed the connection locally.
         is_local: bool,

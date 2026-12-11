@@ -40,7 +40,14 @@ pub async fn receive_files(
         let msg: TransferMsg = proto::read_message(recv).await?;
 
         match msg {
-            TransferMsg::FileHeader(header) => {
+            TransferMsg::FileHeader(mut header) => {
+                // `hop cp file host:newname`: the one incoming top-level file
+                // lands under the destination's name.
+                if let Some(name) = &params.opts.rename_single_file
+                    && !header.path.contains('/')
+                {
+                    header.path = name.clone();
+                }
                 let target = safe_join(&dest_dir, &header.path)?;
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
@@ -55,9 +62,7 @@ pub async fn receive_files(
 
                 match result {
                     Ok(_wire_bytes) => {
-                        fs::rename(&tmp_path, &target).with_context(|| {
-                            format!("rename {} -> {}", tmp_path.display(), target.display())
-                        })?;
+                        place_file(&dest_dir, &header.path, &tmp_path, &target, params)?;
                         set_metadata(&target, header.mode, header.mtime);
                         total_bytes += header.size; // actual file size, not wire bytes
                         progress.file_done(&header.path);
@@ -109,8 +114,18 @@ pub async fn receive_files(
                 }
             }
             TransferMsg::DeletePath(path) => {
+                if !params.opts.allow_delete {
+                    bail!(
+                        "unexpected DeletePath rejected ({path}): delete mode is not enabled for this transfer"
+                    );
+                }
                 let target = safe_join(&dest_dir, &path)?;
-                if target.is_dir() {
+                if let Some(bk) = params.opts.backup_path(&dest_dir, &path) {
+                    // --backup: a deleted path is moved aside, not removed.
+                    if let Err(e) = move_to_backup(&target, &bk) {
+                        tracing::warn!("backup of deleted {path} failed: {e:#}");
+                    }
+                } else if target.is_dir() {
                     let _ = fs::remove_dir_all(&target);
                 } else {
                     let _ = fs::remove_file(&target);
@@ -129,6 +144,79 @@ pub async fn receive_files(
     Ok(total_bytes)
 }
 
+/// Move a fully received temp file into place, first moving any existing
+/// file aside when `--backup` is on.
+fn place_file(
+    dest_dir: &Path,
+    rel: &str,
+    tmp_path: &Path,
+    target: &Path,
+    params: &NegotiatedParams,
+) -> Result<()> {
+    if let Some(bk) = params.opts.backup_path(dest_dir, rel)
+        && fs::symlink_metadata(target).is_ok_and(|m| !m.is_dir())
+    {
+        move_to_backup(target, &bk)?;
+    }
+    fs::rename(tmp_path, target)
+        .with_context(|| format!("rename {} -> {}", tmp_path.display(), target.display()))
+}
+
+/// Move `target` to `backup`, replacing an older backup there.
+fn move_to_backup(target: &Path, backup: &Path) -> Result<()> {
+    if fs::symlink_metadata(target).is_err() {
+        return Ok(());
+    }
+    if let Some(parent) = backup.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating backup dir {}", parent.display()))?;
+    }
+    if fs::symlink_metadata(backup).is_ok_and(|m| m.is_dir()) {
+        fs::remove_dir_all(backup)?;
+    }
+    fs::rename(target, backup)
+        .or_else(|_| {
+            // A backup dir on another filesystem: copy, then remove.
+            fs::copy(target, backup)?;
+            fs::remove_file(target)
+        })
+        .with_context(|| format!("backup {} -> {}", target.display(), backup.display()))
+}
+
+/// Writer wrapper that caps total decompressed/written output bytes to protect
+/// against zstd decompression bombs and runaway streams.
+struct BoundedWriter<W> {
+    inner: W,
+    written: u64,
+    limit: u64,
+}
+
+impl<W: Write> Write for BoundedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len() as u64);
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed file output exceeds permitted limit ({} bytes)",
+                    self.limit
+                ),
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Extra headroom above declared `header.size` for live files that grow
+/// slightly while being read, while still blocking multi-GB zstd bombs.
+const DECOMPRESS_SIZE_HEADROOM: u64 = 16 * 1024 * 1024;
+
 /// Read FileData chunks until FileEnd, writing to `path`.
 async fn receive_file_data(
     recv: &mut (impl tokio::io::AsyncRead + Unpin),
@@ -140,11 +228,16 @@ async fn receive_file_data(
 ) -> Result<u64> {
     let file = fs::File::create(path)
         .with_context(|| format!("create file: {}", path.display()))?;
+    let output_limit = total_size.saturating_add(DECOMPRESS_SIZE_HEADROOM);
     let mut bytes_written = 0u64;
 
     if params.is_compressed() {
-        // Compressed path: accumulate compressed data, then decompress at FileEnd
-        let mut decoder = zstd::stream::write::Decoder::new(file)
+        let bounded = BoundedWriter {
+            inner: file,
+            written: 0,
+            limit: output_limit,
+        };
+        let mut decoder = zstd::stream::write::Decoder::new(bounded)
             .with_context(|| format!("zstd decoder init: {}", path.display()))?;
 
         loop {
@@ -162,11 +255,13 @@ async fn receive_file_data(
         }
 
         decoder.flush()?;
-        // Drop the decoder to finalize the zstd stream and release the inner file
         drop(decoder);
     } else {
-        // Uncompressed path
-        let mut file = file;
+        let mut file = BoundedWriter {
+            inner: file,
+            written: 0,
+            limit: output_limit,
+        };
         loop {
             let msg: TransferMsg = proto::read_message(recv).await?;
             match msg {
@@ -312,9 +407,7 @@ pub async fn receive_files_from_data_stream(
 
                 match result {
                     Ok(bytes_written) => {
-                        fs::rename(&tmp_path, &target).with_context(|| {
-                            format!("rename {} -> {}", tmp_path.display(), target.display())
-                        })?;
+                        place_file(dest_dir, &header.path, &tmp_path, &target, params)?;
                         set_metadata(&target, header.mode, header.mtime);
                         total_bytes += bytes_written;
                         let _ = ack_tx
@@ -541,9 +634,7 @@ pub async fn receive_files_with_delta(
 
                 match result {
                     Ok(_wire_bytes) => {
-                        fs::rename(&tmp_path, &target).with_context(|| {
-                            format!("rename {} -> {}", tmp_path.display(), target.display())
-                        })?;
+                        place_file(&dest_dir, &header.path, &tmp_path, &target, params)?;
                         set_metadata(&target, header.mode, header.mtime);
                         total_bytes += header.size; // actual file size, not wire bytes
                         progress.file_done(&header.path);
@@ -570,12 +661,29 @@ pub async fn receive_files_with_delta(
 
                 progress.file_started(&path, new_size);
 
-                // Collect delta ops
+                // Collect delta ops with strict size/op bounds to prevent
+                // reconstruction amplification DoS.
+                let max_delta_output = new_size.saturating_add(DECOMPRESS_SIZE_HEADROOM);
+                let mut planned_output = 0u64;
                 let mut ops = Vec::new();
                 loop {
                     let op_msg: TransferMsg = proto::read_message(recv).await?;
                     match op_msg {
-                        TransferMsg::DeltaOp(op) => ops.push(op),
+                        TransferMsg::DeltaOp(op) => {
+                            let op_bytes = match &op {
+                                super::delta::DeltaOperation::CopyBlock { .. } => {
+                                    crate::proto::DELTA_BLOCK_SIZE as u64
+                                }
+                                super::delta::DeltaOperation::Literal(bytes) => bytes.len() as u64,
+                            };
+                            planned_output = planned_output.saturating_add(op_bytes);
+                            if planned_output > max_delta_output {
+                                bail!(
+                                    "delta reconstruction output exceeds permitted limit ({max_delta_output} bytes)"
+                                );
+                            }
+                            ops.push(op);
+                        }
                         TransferMsg::DeltaEnd => break,
                         TransferMsg::Error(e) => bail!("remote error during delta: {e}"),
                         other => bail!("unexpected message during delta: {other:?}"),
@@ -590,9 +698,7 @@ pub async fn receive_files_with_delta(
                     crate::proto::DELTA_BLOCK_SIZE,
                 ) {
                     Ok(_written) => {
-                        fs::rename(&tmp_path, &target).with_context(|| {
-                            format!("rename {} -> {}", tmp_path.display(), target.display())
-                        })?;
+                        place_file(&dest_dir, &path, &tmp_path, &target, params)?;
                         set_metadata(&target, mode, mtime);
                         total_bytes += new_size; // actual file size
                         // bytes_saved tracks how much we avoided sending over the wire
@@ -641,8 +747,18 @@ pub async fn receive_files_with_delta(
                 }
             }
             TransferMsg::DeletePath(path) => {
+                if !params.opts.allow_delete {
+                    bail!(
+                        "unexpected DeletePath rejected ({path}): delete mode is not enabled for this transfer"
+                    );
+                }
                 let target = safe_join(&dest_dir, &path)?;
-                if target.is_dir() {
+                if let Some(bk) = params.opts.backup_path(&dest_dir, &path) {
+                    // --backup: a deleted path is moved aside, not removed.
+                    if let Err(e) = move_to_backup(&target, &bk) {
+                        tracing::warn!("backup of deleted {path} failed: {e:#}");
+                    }
+                } else if target.is_dir() {
                     let _ = fs::remove_dir_all(&target);
                 } else {
                     let _ = fs::remove_file(&target);
@@ -737,7 +853,7 @@ fn validate_symlink_within(rel_link_path: &str, target: &str) -> Result<()> {
 }
 
 /// Join `base / relative` and validate the result stays within `base`
-/// to prevent path traversal attacks.
+/// to prevent path traversal and intermediate-symlink escape attacks.
 fn safe_join(base: &Path, relative: &str) -> Result<PathBuf> {
     let rel_path = Path::new(relative);
     if rel_path.is_absolute() || has_parent_dir_component(rel_path) {
@@ -746,23 +862,34 @@ fn safe_join(base: &Path, relative: &str) -> Result<PathBuf> {
 
     let joined = base.join(relative);
 
-    // Canonicalize if the path exists, otherwise check the parent
-    let resolved = if joined.exists() {
-        joined.canonicalize()?
-    } else {
-        // Ensure the parent exists and is within base
-        if let Some(parent) = joined.parent()
-            && parent.exists()
-        {
-            let canonical_parent = parent.canonicalize()?;
-            if !canonical_parent.starts_with(base) {
-                bail!("path traversal rejected: {relative}");
-            }
-        }
-        joined
-    };
+    // Walk up to the nearest existing ancestor (which may be `joined` itself,
+    // an intermediate directory/symlink, or `base`) and canonicalize it. This
+    // catches `base/symlink_to_etc/nonexistent_sub/file` where `parent()` does
+    // not exist yet so a naive `parent.exists()` check would skip canonicalization.
+    let mut ancestor = joined.as_path();
+    let mut suffix_components = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            bail!("path traversal rejected: {relative}");
+        };
+        suffix_components.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            bail!("path traversal rejected: {relative}");
+        };
+        ancestor = parent;
+    }
 
-    if resolved.exists() && !resolved.starts_with(base) {
+    let canonical_ancestor = ancestor.canonicalize()?;
+    if !canonical_ancestor.starts_with(base) {
+        bail!("path traversal rejected: {relative}");
+    }
+
+    let mut resolved = canonical_ancestor;
+    for comp in suffix_components.into_iter().rev() {
+        resolved.push(comp);
+    }
+
+    if !resolved.starts_with(base) {
         bail!("path traversal rejected: {relative}");
     }
 

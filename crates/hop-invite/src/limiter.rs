@@ -4,15 +4,21 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
+/// Maximum number of tracked identities in [`AttemptLimiter`] to prevent
+/// unbounded memory growth under a random-keypair flood.
+pub const DEFAULT_MAX_ENTRIES: usize = 4096;
+
 /// Token bucket per remote identity: `burst` attempts, refilled at
 /// `refill_per_sec`, and a `ban` once spent. Quiet identities are forgotten
-/// after `idle_forget` so the map stays bounded under churn.
+/// after `idle_forget` and the map is hard-capped at `max_entries` so memory
+/// stays bounded under random-keypair floods.
 #[derive(Debug)]
 pub struct AttemptLimiter<K> {
     pub burst: f64,
     pub refill_per_sec: f64,
     pub ban: Duration,
     pub idle_forget: Duration,
+    pub max_entries: usize,
     buckets: HashMap<K, Bucket>,
 }
 
@@ -32,7 +38,14 @@ impl<K: Hash + Eq + Clone> Default for AttemptLimiter<K> {
 
 impl<K: Hash + Eq + Clone> AttemptLimiter<K> {
     pub fn new(burst: f64, refill_per_sec: f64, ban: Duration, idle_forget: Duration) -> Self {
-        Self { burst, refill_per_sec, ban, idle_forget, buckets: HashMap::new() }
+        Self {
+            burst,
+            refill_per_sec,
+            ban,
+            idle_forget,
+            max_entries: DEFAULT_MAX_ENTRIES,
+            buckets: HashMap::new(),
+        }
     }
 
     /// Spend one attempt for `key` at `now`. `false` means refuse without
@@ -42,6 +55,21 @@ impl<K: Hash + Eq + Clone> AttemptLimiter<K> {
         self.buckets.retain(|_, b| {
             now.duration_since(b.last) < idle_forget || b.banned_until.is_some_and(|t| t > now)
         });
+        if !self.buckets.contains_key(key) && self.buckets.len() >= self.max_entries.max(1) {
+            // Prefer evicting the oldest non-banned entry; if all entries are
+            // actively banned, evict the oldest entry overall so memory never
+            // grows past `max_entries`.
+            let victim = self
+                .buckets
+                .iter()
+                .filter(|(_, b)| !b.banned_until.is_some_and(|t| t > now))
+                .min_by_key(|(_, b)| b.last)
+                .or_else(|| self.buckets.iter().min_by_key(|(_, b)| b.last))
+                .map(|(k, _)| k.clone());
+            if let Some(v) = victim {
+                self.buckets.remove(&v);
+            }
+        }
         let burst = self.burst;
         let bucket = self
             .buckets

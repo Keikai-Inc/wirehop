@@ -254,7 +254,11 @@ async fn probe_once(
     let started = Instant::now();
     // Throwaway identity: relay-only, no address lookup, no mDNS, so the dial
     // can only succeed the way a remote client's would — through the relay.
-    let probe_ep = Endpoint::empty_builder()
+    let kex_mode = hop_net::PqKexMode::from_env_opt().unwrap_or(hop_net::PqKexMode::PqRequired);
+    let probe_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .crypto_provider(kex_mode.crypto_provider())
+        .ca_crypto_provider(hop_net::pq_crypto_provider())
+        .min_relay_protocol_version(hop_net::min_relay_protocol_version_from_env())
         .relay_mode(RelayMode::custom([relay.clone()]))
         .bind()
         .await

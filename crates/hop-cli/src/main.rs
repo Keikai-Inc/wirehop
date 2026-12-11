@@ -10,6 +10,7 @@ mod itemize;
 mod memprofile;
 mod netstats;
 mod oauth;
+mod onboard;
 mod mux;
 mod progress_ui;
 mod reconnect;
@@ -192,10 +193,11 @@ async fn real_main() -> Result<()> {
             let sandbox = build_sandbox_policy(preset.as_deref(), read_only, no_network, &scopes, &allow_commands)?;
             cmd_exec(secret_key, &target, &config_dir, &command, sandbox).await
         }
-        Command::Cp { recursive, paths } => {
+        Command::Cp { recursive, limit, transfer, paths, preserve: _, compress: _, relay: _ } => {
             let config_dir = config::ensure_config_dir(cli.config.as_deref())?;
-            let secret_key = config::load_or_generate_identity(&config_dir)?;
-            cmd_cp(secret_key, &config_dir, recursive, &paths).await
+            let _ = config::load_or_generate_identity(&config_dir)?;
+            let opts = build_transfer_options("cp", &transfer, &SyncSelection::default(), limit)?;
+            cmd_cp(&config_dir, recursive, &paths, opts, transfer.quiet).await
         }
         Command::Tunnel { target, spec } => {
             let config_dir = config::ensure_config_dir(cli.config.as_deref())?;
@@ -203,22 +205,61 @@ async fn real_main() -> Result<()> {
         }
         Command::Sync {
             delete,
+            delete_excluded,
+            max_delete,
+            update,
+            existing,
+            ignore_existing,
+            size_only,
+            ignore_times,
+            whole_file,
+            cvs_short,
             dry_run,
             itemize,
             stats,
             no_progress,
-            source,
-            dest,
+            delete_before,
+            delete_after,
+            transfer,
+            paths,
             // no-op compat flags
             archive: _,
             compress: _,
             partial_progress: _,
             progress: _,
             human_readable: _,
+            checksum: _,
+            recursive: _,
+            links: _,
+            perms: _,
+            times: _,
+            owner: _,
+            group: _,
+            devices: _,
         } => {
             let config_dir = config::ensure_config_dir(cli.config.as_deref())?;
-            let secret_key = config::load_or_generate_identity(&config_dir)?;
-            cmd_sync(secret_key, &config_dir, delete, dry_run, itemize, stats, no_progress, &source, &dest).await
+            let _ = config::load_or_generate_identity(&config_dir)?;
+            let sel = SyncSelection {
+                delete_excluded,
+                max_delete,
+                update,
+                existing,
+                ignore_existing,
+                size_only,
+                ignore_times,
+                whole_file,
+                cvs_short,
+            };
+            let opts = build_transfer_options("sync", &transfer, &sel, None)?;
+            let flags = SyncFlags {
+                // rsync: --delete-excluded and the --delete-WHEN forms imply --delete.
+                delete: delete || delete_excluded || delete_before || delete_after,
+                dry_run,
+                itemize,
+                stats,
+                no_progress: no_progress || transfer.quiet,
+            };
+            cmd_sync(&config_dir, flags, opts, &paths).await
         }
         Command::Config { action } => {
             let host_config_dir = config::resolve_host_config_dir(cli.config.as_deref())?;
@@ -278,6 +319,25 @@ async fn real_main() -> Result<()> {
             };
             let user_dir = config::ensure_config_dir(cli.config.as_deref())?;
             cmd_fleet(&host_dir, &user_dir, action).await
+        }
+        Command::Onboard {
+            host,
+            profile,
+            dry_run,
+            check_only,
+            allow_classical_migrate,
+        } => {
+            let user_dir = config::ensure_config_dir(cli.config.as_deref())?;
+            onboard::run(
+                &user_dir,
+                &host,
+                &profile,
+                dry_run,
+                check_only,
+                allow_classical_migrate,
+                agent_out::json_mode(),
+            )
+            .await
         }
         Command::Cap { action } => {
             let config_dir = config::resolve_host_config_dir(cli.config.as_deref())?;
@@ -439,8 +499,8 @@ async fn real_main() -> Result<()> {
         Command::PrivsepProbe { .. } | Command::PrivsepProbeChild { .. } => {
             anyhow::bail!("privsep probe is unix-only")
         }
-        Command::TransferHelper { mode, dest, compression, chunk_size, features_version } => {
-            cmd_transfer_helper(&mode, &dest, compression.as_deref(), chunk_size, features_version)
+        Command::TransferHelper { mode, dest, compression, chunk_size, features_version, dry_run } => {
+            cmd_transfer_helper(&mode, &dest, compression.as_deref(), chunk_size, features_version, dry_run)
                 .await
         }
         Command::External(args) => {
@@ -828,10 +888,38 @@ async fn cmd_host(secret_key: iroh::SecretKey, config_dir: &std::path::Path, qui
         }
     }
 
+    // Ensure this host's ML-DSA-65 post-quantum identity exists (0600) and record
+    // PQ posture in the health registry for `hop status` / `hop doctor`.
+    let pq_kp = hop_core::pq::load_or_generate_ml_dsa_identity(config_dir)?;
+    let pq_kex_mode = hop_core::pq::effective_pq_kex_mode(config_dir);
+    let pq_auth_mode = hop_core::pq::effective_pq_auth_mode(config_dir);
+    let warren_psk_enabled = hop_core::pq::load_warren_psk(config_dir)?.is_some();
+    let relay_min_ver = match hop_core::net::relay::relay_min_protocol_version() {
+        iroh::RelayProtocolVersion::V1 => "v1",
+        iroh::RelayProtocolVersion::V2 => "v2",
+        iroh::RelayProtocolVersion::V3 => "v3",
+        _ => "v3",
+    };
+    hop_core::health::note_pq_posture(
+        pq_kex_mode.as_str(),
+        pq_auth_mode.as_str(),
+        Some(pq_kp.fingerprint()),
+        warren_psk_enabled,
+        relay_min_ver,
+    );
+    tracing::info!(
+        "PQ posture: kex={} auth={} ml_dsa_fp={} psk={} relay_min={}",
+        pq_kex_mode.as_str(),
+        pq_auth_mode.as_str(),
+        pq_kp.fingerprint(),
+        warren_psk_enabled,
+        relay_min_ver
+    );
+
     // Derive the netdoc endpoint key before the host secret is moved into the
     // host endpoint. The netdoc stack runs on its own isolated endpoint.
     let netdoc_key = net::derive_netdoc_secret_key(&secret_key);
-    let endpoint = net::create_host_endpoint(secret_key).await?;
+    let endpoint = net::create_host_endpoint_for_config(secret_key, config_dir).await?;
 
     let relay_url = net::host_relay_url(&endpoint);
     tracing::info!("Hosting as: {public_key}");
@@ -888,7 +976,7 @@ async fn cmd_host(secret_key: iroh::SecretKey, config_dir: &std::path::Path, qui
     if config_dir == hop_core::config::system_config_dir() {
         mux_socks.push(config_dir.join("agent.sock"));
     }
-    let mux_flush = match agent::spawn_mux_listener(endpoint.clone(), &mux_socks)
+    let mux_flush = match agent::spawn_mux_listener(endpoint.clone(), config_dir.to_path_buf(), &mux_socks)
     {
         Ok(tx) => Some(tx),
         Err(e) => {
@@ -1221,6 +1309,9 @@ async fn cmd_host(secret_key: iroh::SecretKey, config_dir: &std::path::Path, qui
                             // warren by enable_vpn; admin-gated under C1 enforce).
                             let authored_policy =
                                 std::fs::read_to_string(cfg.join("acl_policy.cedar")).ok();
+                            if let Err(e) = net.configure_vpn_pq_auth(&cfg) {
+                                tracing::warn!("vpn: failed to configure PQ auth: {e:#}");
+                            }
                             match net
                                 .enable_vpn(&host_node_id, &host_tags, authored_policy.as_deref())
                                 .await
@@ -1286,8 +1377,9 @@ async fn cmd_host(secret_key: iroh::SecretKey, config_dir: &std::path::Path, qui
                         let vpn_endpoint = Some(net.own_vpn_endpoint_value());
                         if !fnode.is_empty() && fnode != host_node_id {
                             let ep = main_endpoint.clone();
+                            let cfg_c = cfg.clone();
                             tokio::spawn(async move {
-                                announce_netdoc_author_with_retry(ep, &fnode, &author, self_doc, vpn_endpoint).await;
+                                announce_netdoc_author_with_retry(ep, cfg_c, &fnode, &author, self_doc, vpn_endpoint).await;
                             });
                         }
                     }
@@ -1853,22 +1945,107 @@ async fn handle_incoming_inner(
     let protocol_version = net::negotiated_protocol_version(conn);
     tracing::info!("Connection from: {} (protocol v{})", remote_id.fmt_short(), protocol_version);
 
-    // First bi-stream: full authentication — bounded (see APP_HANDSHAKE_DEADLINE).
+    // First bi-stream: mutual ML-DSA-65 (+ optional Warren PSK) TLS-exporter-bound
+    // PQ authentication gate followed by peer/invite authorization — bounded.
+    let local_id = config::load_identity(config_dir)
+        .map(|k| k.public())
+        .context("load host identity for PQ auth")?;
     let auth_started = std::time::Instant::now();
     let authed = tokio::time::timeout(APP_HANDSHAKE_DEADLINE, async {
         let (mut send, mut recv) = conn.accept_bi().await?;
         tracing::debug!("First bi-stream accepted from {}", remote_id.fmt_short());
         let netdoc_ref = netdoc.get().map(|arc| arc.as_ref());
-        let result = auth::authenticate_client(
+
+        // Look up pinned ML-DSA-65 public key from local peers.json or netdoc replica.
+        let mut expected_client_pub = PeersStore::load(config_dir)
+            .ok()
+            .and_then(|p| p.peer_ml_dsa_pub(&remote_id).map(String::from))
+            .and_then(|b64| hop_core::pq::MlDsaPublicKey::from_b64(&b64).ok());
+        if expected_client_pub.is_none()
+            && let Some(nd) = netdoc_ref
+            && let Ok(Some(dp)) = nd.get_peer(&remote_id.to_string()).await
+        {
+            expected_client_pub = dp
+                .ml_dsa_pub
+                .as_deref()
+                .and_then(|b64| hop_core::pq::MlDsaPublicKey::from_b64(b64).ok());
+        }
+
+        let pq_outcome = hop_core::pq::accept_and_verify_pq(
+            conn,
+            &local_id,
+            config_dir,
+            expected_client_pub.as_ref(),
             &mut send,
             &mut recv,
-            &remote_id,
-            config_dir,
-            netdoc_ref,
-            protocol_version,
         )
         .await?;
-        Ok::<_, anyhow::Error>((send, recv, result))
+
+        match pq_outcome {
+            hop_core::pq::ServerPqOutcome::Verified {
+                client_ml_dsa_pub,
+                session_info,
+            } => {
+                tracing::info!(
+                    "PQ auth verified for peer {} (kex={}, auth={}, fp={})",
+                    remote_id.fmt_short(),
+                    session_info.kex_group,
+                    session_info.auth_label(),
+                    client_ml_dsa_pub.fingerprint()
+                );
+                hop_core::health::note_pq_session(&session_info);
+                // PQ bi-stream 0 is complete; accept bi-stream 1 for application auth/request.
+                let (mut app_send, mut app_recv) = conn.accept_bi().await?;
+                let result = auth::authenticate_client_with_pq(
+                    &mut app_send,
+                    &mut app_recv,
+                    &remote_id,
+                    config_dir,
+                    netdoc_ref,
+                    protocol_version,
+                    Some(&client_ml_dsa_pub),
+                    None,
+                    Some(&session_info),
+                )
+                .await?;
+                Ok::<_, anyhow::Error>((app_send, app_recv, result))
+            }
+            hop_core::pq::ServerPqOutcome::LegacyClassical {
+                first_msg,
+                session_info,
+            } => {
+                hop_core::health::note_pq_session(&session_info);
+                let result = auth::authenticate_client_with_pq(
+                    &mut send,
+                    &mut recv,
+                    &remote_id,
+                    config_dir,
+                    netdoc_ref,
+                    protocol_version,
+                    None,
+                    Some(*first_msg),
+                    Some(&session_info),
+                )
+                .await?;
+                Ok::<_, anyhow::Error>((send, recv, result))
+            }
+            hop_core::pq::ServerPqOutcome::Rejected { reason } => {
+                tracing::warn!(
+                    "PQ auth rejected peer {}: {reason}",
+                    remote_id.fmt_short()
+                );
+                hop_core::audit::record(
+                    hop_core::audit::AuditEvent::new(
+                        hop_core::audit::AuditCategory::Connection,
+                        "connection.rejected",
+                        hop_core::audit::AuditOutcome::Deny,
+                    )
+                    .actor(remote_id.to_string())
+                    .detail(format!("pq_auth: {reason}")),
+                );
+                Ok::<_, anyhow::Error>((send, recv, (AuthOutcome::Rejected, None)))
+            }
+        }
     })
     .await;
     let (send, mut recv, (outcome, _first_msg)) = match authed {
@@ -1996,6 +2173,19 @@ async fn handle_incoming_inner(
                 let _ = send.finish();
                 return;
             }
+            // Re-check revocation on every new multiplexed stream so a peer
+            // revoked mid-connection cannot keep opening new sessions.
+            if let Some(ref netdoc_arc) = nd
+                && netdoc_arc.is_revoked(&pid).await.unwrap_or(false)
+            {
+                tracing::warn!(
+                    "Multiplexed stream from {} rejected: peer revoked in netdoc",
+                    &pid[..10.min(pid.len())]
+                );
+                let _ = proto::write_message(&mut send, &HostMessage::AuthResult { authorized: false }).await;
+                conn_c.close(1u32.into(), b"revoked");
+                return;
+            }
             if let Err(e) = dispatch_session(Some(msg), conn_c, send, recv, u.as_deref(), protocol_version, &pid, &r, &s, &cd, reg, ds, ext, nd).await {
                 tracing::error!("Session error: {e:#}");
             }
@@ -2093,6 +2283,7 @@ fn session_capability_denied(
 /// backoff — the founder may be briefly offline, or not yet have admitted us.
 async fn announce_netdoc_author_with_retry(
     endpoint: iroh::Endpoint,
+    config_dir: std::path::PathBuf,
     founder_node_hex: &str,
     author_hex: &str,
     self_doc: Option<String>,
@@ -2117,7 +2308,7 @@ async fn announce_netdoc_author_with_retry(
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        match announce_netdoc_author_once(&endpoint, founder_id, author_hex, self_doc.as_deref(), vpn_endpoint.as_deref()).await {
+        match announce_netdoc_author_once(&endpoint, &config_dir, founder_id, author_hex, self_doc.as_deref(), vpn_endpoint.as_deref()).await {
             Ok(true) => {
                 tracing::info!("netdoc announce: founder recorded our author binding + self-doc + vpn endpoint");
                 // Recorded — refresh periodically rather than stopping.
@@ -2195,6 +2386,7 @@ fn spawn_vpn_peer_probe(net: std::sync::Arc<hop_core::netdoc::NetDoc>, host_endp
 /// One announce round-trip over the main endpoint.
 async fn announce_netdoc_author_once(
     endpoint: &iroh::Endpoint,
+    config_dir: &std::path::Path,
     founder_id: iroh::PublicKey,
     author_hex: &str,
     self_doc: Option<&str>,
@@ -2207,6 +2399,37 @@ async fn announce_netdoc_author_once(
         hop_core::proto::ALPN_V3,
     )
     .await?;
+    let expected_pk = KnownHostsStore::load(config_dir)
+        .ok()
+        .and_then(|kh| kh.host_ml_dsa_pub(&founder_id).map(String::from))
+        .and_then(|b64| hop_core::pq::MlDsaPublicKey::from_b64(&b64).ok());
+    let auth_mode = hop_core::pq::effective_pq_auth_mode(config_dir);
+    let conn = match hop_core::pq::client_pq_handshake(
+        &conn,
+        &endpoint.id(),
+        config_dir,
+        expected_pk.as_ref(),
+    )
+    .await
+    {
+        Ok(_) => conn,
+        Err(e) if auth_mode == hop_core::pq::PqAuthMode::HybridMigrate && expected_pk.is_none() => {
+            tracing::warn!("netdoc announce: founder failed PQ auth ({e:#}); retrying classically under hybrid_migrate");
+            conn.close(0u32.into(), b"pq-migrate-retry");
+            let (legacy, _) = hop_core::net::connect_to_host_with_alpn(
+                endpoint,
+                founder_id,
+                None,
+                hop_core::proto::ALPN_V3,
+            )
+            .await?;
+            legacy
+        }
+        Err(e) => {
+            conn.close(1u32.into(), b"pq-auth-failed");
+            return Err(e.context("netdoc announce PQ auth failed"));
+        }
+    };
     let (mut send, mut recv) = conn.open_bi().await.context("open_bi for announce")?;
     proto::write_message(
         &mut send,
@@ -2331,7 +2554,15 @@ async fn dispatch_session(
             shell::host_tunnel_session(send, recv, port, protocol_version).await?;
         }
         Some(ClientMessage::RequestPeerOp(request)) => {
-            tracing::info!("Peer op from {}: {:?}", peer_id, request);
+            // Never log raw secret values (e.g. SecretsSet payload) at INFO level.
+            let op_label = match &request {
+                hop_core::proto::PeerRequest::SecretsSet { name, .. } => format!("SecretsSet({name}, [REDACTED])"),
+                hop_core::proto::PeerRequest::SecretsGet { name } => format!("SecretsGet({name})"),
+                hop_core::proto::PeerRequest::SecretsDelete { name } => format!("SecretsDelete({name})"),
+                hop_core::proto::PeerRequest::SecretsList => "SecretsList".to_string(),
+                other => format!("{other:?}"),
+            };
+            tracing::info!("Peer op from {}: {}", peer_id, hop_core::pq::scrub_secrets(&op_label));
             // Four-way routing:
             //  - CapEnable/CapRun need hop-mcp's capability definitions, handled inline.
             //  - Extension* (single-response) variants are async (they wait on an
@@ -2439,7 +2670,11 @@ async fn dispatch_session(
                 proto::write_message(&mut send, &proto::HostMessage::AdminResponse(resp)).await?;
                 return Ok(());
             }
-            tracing::info!("Admin request from creator {}: {:?}", peer_id, request);
+            let admin_label = match &request {
+                AdminRequest::RedeemAggregateInvite { .. } => "RedeemAggregateInvite([REDACTED])".to_string(),
+                other => format!("{other:?}"),
+            };
+            tracing::info!("Admin request from creator {}: {}", peer_id, hop_core::pq::scrub_secrets(&admin_label));
             let relay_url = std::fs::read_to_string(config_dir.join("relay_url")).ok();
             let secret_key = config::load_identity(config_dir)?;
             let host_public_key = secret_key.public();
@@ -2561,6 +2796,8 @@ fn emit_transfer_summary_json(summary: &hop_core::transfer::progress::TransferSu
         "bytes_saved": summary.bytes_saved,
         "elapsed_ms": summary.elapsed.as_millis() as u64,
         "errors": summary.errors,
+        "files_removed": summary.files_removed,
+        "deletes_withheld": summary.deletes_withheld,
     }));
     true
 }
@@ -2918,23 +3155,23 @@ async fn cmd_transfer_helper(
     compression: Option<&str>,
     chunk_size: usize,
     features_version: u32,
+    dry_run: bool,
 ) -> Result<()> {
     use hop_core::transfer::negotiation::{Compression, NegotiatedParams};
 
-    let params = NegotiatedParams {
-        compression: compression.and_then(|c| {
-            if let Some(level_str) = c.strip_prefix("zstd:") {
-                level_str.parse().ok().map(|level| Compression::Zstd { level })
-            } else {
-                None
-            }
-        }),
-        max_chunk_size: chunk_size,
-        features_version,
-    };
+    let mut params = NegotiatedParams::legacy();
+    params.compression = compression.and_then(|c| {
+        if let Some(level_str) = c.strip_prefix("zstd:") {
+            level_str.parse().ok().map(|level| Compression::Zstd { level })
+        } else {
+            None
+        }
+    });
+    params.max_chunk_size = chunk_size;
+    params.features_version = features_version;
 
     let dest_path = std::path::Path::new(dest);
-    hop_core::transfer::helper::run_transfer_helper(mode, dest_path, params).await
+    hop_core::transfer::helper::run_transfer_helper(mode, dest_path, params, dry_run).await
 }
 
 /// List processes using libproc + sysctl (works inside macOS sandbox without setuid).
@@ -2983,6 +3220,11 @@ fn promote_binary(source: &std::path::Path, target: &std::path::Path) -> Result<
     let same = std::fs::canonicalize(source).ok() == std::fs::canonicalize(target).ok()
         && target.exists();
     if !same {
+        // A fresh macOS has no /usr/local/bin until something creates it.
+        if let Some(dir) = target.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
+        }
         std::fs::copy(source, target)
             .with_context(|| format!("promoting {} -> {}", source.display(), target.display()))?;
     }
@@ -3898,472 +4140,783 @@ async fn cmd_tunnel(config_dir: &std::path::Path, target: &str, spec: &str) -> R
     }
 }
 
-async fn cmd_cp(
-    _secret_key: iroh::SecretKey,
-    config_dir: &std::path::Path,
-    recursive: bool,
-    paths: &[String],
-) -> Result<()> {
-    if paths.len() < 2 {
-        anyhow::bail!("cp requires at least a source and destination");
-    }
+// ---------------------------------------------------------------------------
+// hop cp / hop sync
+// ---------------------------------------------------------------------------
 
-    let dest_spec = transfer::parse_path_spec(paths.last().unwrap());
-    let source_specs: Vec<PathSpec> = paths[..paths.len() - 1]
-        .iter()
-        .map(|p| transfer::parse_path_spec(p))
-        .collect();
+use hop_core::transfer::options::TransferOptions;
 
-    // Detect trailing slash on source paths (rsync convention: trailing slash = contents only).
-    // Must check raw strings before PathBuf normalization strips the slash.
-    let source_contents_only: Vec<bool> = paths[..paths.len() - 1]
-        .iter()
-        .map(|p| {
-            if let Some(colon_pos) = p.find(':') {
-                p[colon_pos + 1..].ends_with('/')
-            } else {
-                p.ends_with('/')
-            }
-        })
-        .collect();
-
-    // Determine direction: exactly one side must be remote
-    let sources_have_remote = source_specs.iter().any(|s| matches!(s, PathSpec::Remote { .. }));
-    let dest_is_remote = matches!(dest_spec, PathSpec::Remote { .. });
-
-    if sources_have_remote && dest_is_remote {
-        anyhow::bail!("remote-to-remote copy is not supported");
-    }
-    if !sources_have_remote && !dest_is_remote {
-        anyhow::bail!("one side must be remote (use host:path notation)");
-    }
-
-    if dest_is_remote {
-        // Push: local sources -> remote dest
-        let (host, remote_path) = match &dest_spec {
-            PathSpec::Remote { host, path } => (host.as_str(), path.as_str()),
-            _ => unreachable!(),
-        };
-
-        let local_paths: Vec<std::path::PathBuf> = source_specs
-            .iter()
-            .map(|s| match s {
-                PathSpec::Local(p) => Ok(p.clone()),
-                PathSpec::Remote { .. } => anyhow::bail!("mixed local/remote sources not supported"),
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        for p in &local_paths {
-            if !p.exists() {
-                anyhow::bail!("source path does not exist: {}", p.display());
-            }
-            if p.is_dir() && !recursive {
-                anyhow::bail!("{} is a directory (use -r for recursive copy)", p.display());
-            }
-        }
-
-        let request = TransferRequest {
-            mode: TransferMode::Copy { recursive },
-            direction: TransferDirection::Push,
-            remote_path: remote_path.to_string(),
-            delete_extraneous: false,
-            dry_run: false,
-        };
-
-        let (_resolved, mut send, mut recv) = mux::connect_to_host(
-            config_dir, host, None,
-            &ClientMessage::RequestTransfer(request),
-        ).await?;
-
-        // Negotiate params (always use v2 through agent)
-        let params = transfer::negotiate_client(&mut send, &mut recv).await?;
-
-        let state = progress_ui::TransferState::new(true);
-        let render_handle = progress_ui::spawn_render_loop(state.clone());
-
-        let summary =
-            transfer::client_push_copy(&mut send, &mut recv, &local_paths, &source_contents_only, &state, &params).await?;
-        state.mark_finished();
-        let _ = render_handle.await;
-        if !emit_transfer_summary_json(&summary) {
-            eprintln!("{summary}");
-        }
-    } else {
-        // Pull: remote source -> local dest
-        if source_specs.len() != 1 {
-            anyhow::bail!("pull mode supports only one remote source");
-        }
-
-        let (host, remote_path) = match &source_specs[0] {
-            PathSpec::Remote { host, path } => (host.as_str(), path.as_str()),
-            _ => unreachable!(),
-        };
-
-        let local_dest = match &dest_spec {
-            PathSpec::Local(p) => p.clone(),
-            _ => unreachable!(),
-        };
-
-        let request = TransferRequest {
-            mode: TransferMode::Copy { recursive },
-            direction: TransferDirection::Pull,
-            remote_path: remote_path.to_string(),
-            delete_extraneous: false,
-            dry_run: false,
-        };
-
-        let (_resolved, mut send, mut recv) = mux::connect_to_host(
-            config_dir, host, None,
-            &ClientMessage::RequestTransfer(request),
-        ).await?;
-
-        let params = transfer::negotiate_client(&mut send, &mut recv).await?;
-
-        // When pulling a remote directory into an existing local directory,
-        // nest under the source directory name (like scp -r / cp -r).
-        // Skip nesting when source has trailing slash (rsync convention: contents only).
-        let source_has_trailing_slash = source_contents_only[0];
-        let effective_dest = if recursive && local_dest.is_dir() && !source_has_trailing_slash {
-            let dir_name = std::path::Path::new(remote_path)
-                .file_name()
-                .unwrap_or_default();
-            if !dir_name.is_empty() {
-                let nested = local_dest.join(dir_name);
-                std::fs::create_dir_all(&nested)?;
-                nested
-            } else {
-                local_dest.clone()
-            }
-        } else {
-            local_dest.clone()
-        };
-
-        let state = progress_ui::TransferState::new(false);
-        let render_handle = progress_ui::spawn_render_loop(state.clone());
-
-        let summary =
-            transfer::client_pull_copy(&mut send, &mut recv, &effective_dest, &state, &params).await?;
-        state.mark_finished();
-        let _ = render_handle.await;
-        if !emit_transfer_summary_json(&summary) {
-            eprintln!("{summary}");
-        }
-    }
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn cmd_sync(
-    _secret_key: iroh::SecretKey,
-    config_dir: &std::path::Path,
+/// Display options for `hop sync`.
+#[derive(Clone, Copy)]
+struct SyncFlags {
     delete: bool,
     dry_run: bool,
     itemize: bool,
     stats: bool,
     no_progress: bool,
-    source: &str,
-    dest: &str,
-) -> Result<()> {
-    let source_spec = transfer::parse_path_spec(source);
-    let dest_spec = transfer::parse_path_spec(dest);
+}
 
-    let source_is_remote = matches!(source_spec, PathSpec::Remote { .. });
-    let dest_is_remote = matches!(dest_spec, PathSpec::Remote { .. });
+/// Selection options only `hop sync` has (it plans; `hop cp` does not).
+#[derive(Default)]
+struct SyncSelection {
+    delete_excluded: bool,
+    max_delete: Option<u64>,
+    update: bool,
+    existing: bool,
+    ignore_existing: bool,
+    size_only: bool,
+    ignore_times: bool,
+    whole_file: bool,
+    cvs_short: bool,
+}
 
-    if source_is_remote && dest_is_remote {
-        anyhow::bail!("remote-to-remote sync is not supported");
+/// The filter rules in the order they were typed. clap keeps each flag in
+/// its own vec, so the original order comes from the argument indices.
+fn ordered_filter_rules(subcommand: &str, t: &cli::TransferArgs, cvs: bool) -> Result<Vec<String>> {
+    ordered_filter_rules_from(std::env::args_os(), subcommand, t, cvs)
+}
+
+fn ordered_filter_rules_from<I, A>(
+    args: I,
+    subcommand: &str,
+    t: &cli::TransferArgs,
+    cvs: bool,
+) -> Result<Vec<String>>
+where
+    I: IntoIterator<Item = A>,
+    A: Into<std::ffi::OsString> + Clone,
+{
+    use clap::CommandFactory;
+    use hop_core::transfer::{filter, options::read_list_file};
+
+    let from_file = |file: &str, include: bool| -> Result<Vec<String>> {
+        Ok(read_list_file(file)?
+            .into_iter()
+            .map(|line| {
+                // rsync accepts explicit "+ " / "- " prefixes in these files.
+                if line.starts_with("+ ") || line.starts_with("- ") {
+                    line
+                } else if include {
+                    format!("+ {line}")
+                } else {
+                    format!("- {line}")
+                }
+            })
+            .collect())
+    };
+    let convert = |id: &str, v: &str| -> Result<Vec<String>> {
+        Ok(match id {
+            "exclude" => vec![format!("- {v}")],
+            "include" => vec![format!("+ {v}")],
+            "filter" => vec![v.to_string()],
+            "exclude_from" => from_file(v, false)?,
+            "include_from" => from_file(v, true)?,
+            _ => unreachable!(),
+        })
+    };
+
+    let mut tagged: Vec<(usize, Vec<String>)> = Vec::new();
+    let matches = Cli::command().try_get_matches_from(args).ok();
+    let sub = matches.as_ref().and_then(|m| m.subcommand_matches(subcommand));
+    let ids = ["exclude", "include", "filter", "exclude_from", "include_from"];
+    match sub {
+        Some(sub) => {
+            for id in ids {
+                if let (Some(idx), Some(vals)) = (sub.indices_of(id), sub.get_many::<String>(id)) {
+                    for (i, v) in idx.zip(vals) {
+                        tagged.push((i, convert(id, v)?));
+                    }
+                }
+            }
+            if t.rsync_filter > 0
+                && let Some(i) = sub.indices_of("rsync_filter").and_then(|mut i| i.next())
+            {
+                let mut r = vec![": .rsync-filter".to_string()];
+                if t.rsync_filter > 1 {
+                    r.push("- .rsync-filter".to_string());
+                }
+                tagged.push((i, r));
+            }
+        }
+        // Not invoked from a command line we can re-read (e.g. a test):
+        // fall back to filter, include, exclude order.
+        None => {
+            let lists: [(&str, &Vec<String>); 5] = [
+                ("filter", &t.filter),
+                ("include_from", &t.include_from),
+                ("include", &t.include),
+                ("exclude_from", &t.exclude_from),
+                ("exclude", &t.exclude),
+            ];
+            for (id, vals) in lists {
+                for v in vals {
+                    tagged.push((tagged.len(), convert(id, v)?));
+                }
+            }
+            if t.rsync_filter > 0 {
+                tagged.push((usize::MAX - 1, vec![": .rsync-filter".to_string()]));
+            }
+        }
     }
-    if !source_is_remote && !dest_is_remote {
+    tagged.sort_by_key(|(i, _)| *i);
+    let mut rules: Vec<String> = tagged.into_iter().flat_map(|(_, r)| r).collect();
+    if cvs {
+        // rsync adds the CVS rules after everything the user typed.
+        rules.extend(filter::CVS_EXCLUDES.iter().map(|p| format!("- {p}")));
+        rules.push(":- .cvsignore".to_string());
+    }
+    filter::expand_merges(&rules)
+}
+
+fn build_transfer_options(
+    subcommand: &str,
+    t: &cli::TransferArgs,
+    sel: &SyncSelection,
+    scp_limit_kbits: Option<u64>,
+) -> Result<TransferOptions> {
+    use hop_core::transfer::options::{parse_size, read_list_file};
+    let size = |s: &Option<String>| s.as_deref().map(|v| parse_size(v, 1)).transpose();
+    let mut bwlimit = t.bwlimit.as_deref().map(|v| parse_size(v, 1024)).transpose()?;
+    if let Some(k) = scp_limit_kbits {
+        bwlimit = Some(k * 1000 / 8);
+    }
+    let opts = TransferOptions {
+        filters: ordered_filter_rules(subcommand, t, t.cvs_exclude || sel.cvs_short)?,
+        delete_excluded: sel.delete_excluded,
+        files_from: t.files_from.as_deref().map(read_list_file).transpose()?,
+        max_size: size(&t.max_size)?,
+        min_size: size(&t.min_size)?,
+        update: sel.update,
+        existing: sel.existing,
+        ignore_existing: sel.ignore_existing,
+        size_only: sel.size_only,
+        ignore_times: sel.ignore_times,
+        whole_file: sel.whole_file,
+        max_delete: sel.max_delete,
+        backup: t.backup || t.backup_dir.is_some(),
+        backup_dir: t.backup_dir.clone(),
+        suffix: t.suffix.clone(),
+        dest_may_be_file: false,
+        copy_links: t.copy_links,
+        one_file_system: t.one_file_system,
+        bwlimit: bwlimit.filter(|b| *b > 0),
+        remove_source_files: t.remove_source_files,
+        rename_single_file: None,
+        allow_delete: false,
+    };
+    opts.validate()?;
+    Ok(opts)
+}
+
+/// Raw path text after `host:` (or the whole local path), for trailing-slash checks.
+fn path_text(raw: &str) -> &str {
+    match transfer::parse_path_spec(raw) {
+        PathSpec::Remote { .. } => raw.split_once(':').map(|(_, p)| p).unwrap_or(raw),
+        PathSpec::Local(_) => raw,
+    }
+}
+
+/// Split a remote path whose last component is a glob (`/var/log/*.log`)
+/// into the directory to read and the pattern.
+fn split_remote_glob(path: &str) -> Option<(String, String)> {
+    let (dir, last) = match path.rsplit_once('/') {
+        Some((d, l)) => (if d.is_empty() { "/".to_string() } else { d.to_string() }, l),
+        None => ("~".to_string(), path),
+    };
+    if last.contains(['*', '?', '[']) {
+        Some((dir, last.to_string()))
+    } else {
+        None
+    }
+}
+
+/// A scratch directory for relaying remote-to-remote transfers, removed on drop.
+struct RelayDir(std::path::PathBuf);
+
+impl RelayDir {
+    fn new() -> Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!("hop-relay-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&p)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self(p))
+    }
+}
+
+impl Drop for RelayDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Connect, negotiate and send the transfer options.
+pub(crate) async fn open_transfer(
+    config_dir: &std::path::Path,
+    host: &str,
+    request: TransferRequest,
+    opts: TransferOptions,
+) -> Result<(
+    tokio::net::unix::OwnedWriteHalf,
+    tokio::net::unix::OwnedReadHalf,
+    transfer::negotiation::NegotiatedParams,
+)> {
+    let push = matches!(request.direction, TransferDirection::Push);
+    let (_resolved, mut send, mut recv) =
+        mux::connect_to_host(config_dir, host, None, &ClientMessage::RequestTransfer(request)).await?;
+    let params = transfer::negotiate_client(&mut send, &mut recv).await?;
+    let params = transfer::send_options(&mut send, params, opts, push).await?;
+    Ok((send, recv, params))
+}
+
+fn report_removed(summary: &hop_core::transfer::progress::TransferSummary) {
+    if summary.files_removed > 0 && !agent_out::json_mode() {
+        eprintln!("removed {} source file(s)", summary.files_removed);
+    }
+}
+
+async fn cmd_cp(
+    config_dir: &std::path::Path,
+    recursive: bool,
+    paths: &[String],
+    opts: TransferOptions,
+    quiet: bool,
+) -> Result<()> {
+    if paths.len() < 2 {
+        anyhow::bail!("cp requires at least a source and destination");
+    }
+    let (sources, dest) = paths.split_at(paths.len() - 1);
+    let dest = &dest[0];
+    let dest_spec = transfer::parse_path_spec(dest);
+    let specs: Vec<PathSpec> = sources.iter().map(|p| transfer::parse_path_spec(p)).collect();
+    let any_remote_src = specs.iter().any(|s| matches!(s, PathSpec::Remote { .. }));
+    let all_remote_src = specs.iter().all(|s| matches!(s, PathSpec::Remote { .. }));
+    let dest_remote = matches!(dest_spec, PathSpec::Remote { .. });
+
+    if any_remote_src && !all_remote_src {
+        anyhow::bail!("mix of local and remote sources: copy them in separate commands");
+    }
+    if !any_remote_src && !dest_remote {
         anyhow::bail!("one side must be remote (use host:path notation)");
     }
-
-    if dry_run {
-        eprintln!("DRY RUN \u{2014} no files will be transferred");
+    if opts.remove_source_files && any_remote_src && dest_remote {
+        anyhow::bail!("--remove-source-files is not supported for remote-to-remote copies");
     }
 
-    if dest_is_remote {
-        // Push sync: local -> remote
-        let local_dir = match &source_spec {
-            PathSpec::Local(p) => p.clone(),
-            _ => unreachable!(),
-        };
-        let (host, remote_path) = match &dest_spec {
-            PathSpec::Remote { host, path } => (host.as_str(), path.as_str()),
-            _ => unreachable!(),
-        };
-
-        if !local_dir.is_dir() {
-            anyhow::bail!("sync source must be a directory: {}", local_dir.display());
+    match (all_remote_src, dest_remote) {
+        // Push: local sources -> remote dest
+        (false, true) => {
+            let PathSpec::Remote { host, path } = &dest_spec else { unreachable!() };
+            cp_push(config_dir, recursive, sources, host, path, opts, quiet).await
         }
+        // Pull: each remote source -> local dest
+        (true, false) => {
+            let PathSpec::Local(local) = &dest_spec else { unreachable!() };
+            if sources.len() > 1 && !local.is_dir() {
+                std::fs::create_dir_all(local)
+                    .with_context(|| format!("creating {}", local.display()))?;
+            }
+            for (raw, spec) in sources.iter().zip(&specs) {
+                let PathSpec::Remote { host, path } = spec else { unreachable!() };
+                let into_dir = sources.len() > 1 || dest.ends_with('/');
+                cp_pull(config_dir, recursive, host, path, path_text(raw).ends_with('/'), local, into_dir, opts.clone(), quiet)
+                    .await?;
+            }
+            Ok(())
+        }
+        // Remote to remote: relay through a local scratch dir (scp -3).
+        (true, true) => {
+            let PathSpec::Remote { host: dhost, path: dpath } = &dest_spec else { unreachable!() };
+            let relay = RelayDir::new()?;
+            for (raw, spec) in sources.iter().zip(&specs) {
+                let PathSpec::Remote { host, path } = spec else { unreachable!() };
+                let leg_opts = TransferOptions { backup: false, backup_dir: None, suffix: None, ..opts.clone() };
+                cp_pull(config_dir, recursive, host, path, path_text(raw).ends_with('/'), &relay.0, true, leg_opts, quiet)
+                    .await?;
+            }
+            let staged: Vec<String> = std::fs::read_dir(&relay.0)?
+                .flatten()
+                .map(|e| e.path().to_string_lossy().to_string())
+                .collect();
+            if staged.is_empty() {
+                anyhow::bail!("nothing to copy");
+            }
+            // The pull already filtered; the push leg must not filter again
+            // relative to a different root.
+            let push_opts = TransferOptions { filters: vec![], files_from: None, ..opts };
+            cp_push(config_dir, true, &staged, dhost, dpath, push_opts, quiet).await
+        }
+        (false, false) => unreachable!(),
+    }
+}
 
-        // rsync convention: no trailing slash on source → sync the directory
-        // itself into dest (creating dest/source_name/). Trailing slash →
-        // sync the *contents* into dest.
-        let effective_remote = if !source.ends_with('/') {
-            if let Some(dir_name) = local_dir.file_name() {
-                let name = dir_name.to_string_lossy();
-                if remote_path.ends_with('/') {
-                    format!("{}{}", remote_path, name)
-                } else {
-                    format!("{}/{}", remote_path, name)
+async fn cp_push(
+    config_dir: &std::path::Path,
+    recursive: bool,
+    sources: &[String],
+    host: &str,
+    remote_path: &str,
+    mut opts: TransferOptions,
+    quiet: bool,
+) -> Result<()> {
+    let local_paths: Vec<std::path::PathBuf> = sources.iter().map(std::path::PathBuf::from).collect();
+    // rsync convention: a trailing slash on a source directory sends its contents.
+    let contents_only: Vec<bool> = sources.iter().map(|p| p.ends_with('/')).collect();
+    for p in &local_paths {
+        if !p.exists() {
+            anyhow::bail!("source path does not exist: {}", p.display());
+        }
+        if p.is_dir() && !recursive {
+            anyhow::bail!("{} is a directory (use -r for recursive copy)", p.display());
+        }
+    }
+    // `hop cp file host:newname` writes the file as `newname` when that is
+    // not an existing directory on the host.
+    opts.dest_may_be_file = local_paths.len() == 1 && local_paths[0].is_file();
+
+    let request = TransferRequest {
+        mode: TransferMode::Copy { recursive },
+        direction: TransferDirection::Push,
+        remote_path: remote_path.to_string(),
+        delete_extraneous: false,
+        dry_run: false,
+    };
+    let (mut send, mut recv, params) = open_transfer(config_dir, host, request, opts).await?;
+
+    let state = progress_ui::TransferState::new(true);
+    state.set_no_progress(quiet);
+    let render_handle = progress_ui::spawn_render_loop(state.clone());
+    let summary =
+        transfer::client_push_copy(&mut send, &mut recv, &local_paths, &contents_only, &state, &params).await?;
+    state.mark_finished();
+    let _ = render_handle.await;
+    if !emit_transfer_summary_json(&summary) {
+        eprintln!("{summary}");
+    }
+    report_removed(&summary);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cp_pull(
+    config_dir: &std::path::Path,
+    recursive: bool,
+    host: &str,
+    remote_path: &str,
+    source_has_trailing_slash: bool,
+    local_dest: &std::path::Path,
+    dest_is_dir: bool,
+    mut opts: TransferOptions,
+    quiet: bool,
+) -> Result<()> {
+    let mut remote_path = remote_path.to_string();
+    let mut recursive = recursive;
+    let mut contents_only = source_has_trailing_slash;
+
+    // `host:'/var/log/*.log'`: read the directory and select top-level
+    // matches with filter rules (user rules first, so they still win).
+    let globbed = split_remote_glob(&remote_path);
+    if let Some((dir, pattern)) = &globbed {
+        if !recursive {
+            opts.filters.push("- /*/".to_string());
+        }
+        opts.filters.push(format!("+ /{pattern}"));
+        opts.filters.push("- /*".to_string());
+        remote_path = dir.clone();
+        recursive = true;
+        contents_only = true;
+        if !local_dest.is_dir() {
+            std::fs::create_dir_all(local_dest)?;
+        }
+    }
+
+    // When pulling a remote directory into an existing local directory,
+    // nest under the source directory name (like scp -r / cp -r).
+    // Skip nesting when source has trailing slash (rsync convention: contents only).
+    let effective_dest = if recursive && local_dest.is_dir() && !contents_only {
+        let dir_name = std::path::Path::new(&remote_path).file_name().unwrap_or_default();
+        if !dir_name.is_empty() {
+            let nested = local_dest.join(dir_name);
+            std::fs::create_dir_all(&nested)?;
+            nested
+        } else {
+            local_dest.to_path_buf()
+        }
+    } else if globbed.is_none() && !recursive && !dest_is_dir && !local_dest.is_dir() {
+        // `hop cp host:/etc/hosts ./myhosts`: a single file lands *as* the
+        // destination, not inside a new directory of that name.
+        if let Some(name) = local_dest.file_name() {
+            opts.rename_single_file = Some(name.to_string_lossy().to_string());
+        }
+        match local_dest.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        }
+    } else {
+        local_dest.to_path_buf()
+    };
+
+    let request = TransferRequest {
+        mode: TransferMode::Copy { recursive },
+        direction: TransferDirection::Pull,
+        remote_path,
+        delete_extraneous: false,
+        dry_run: false,
+    };
+    let (mut send, mut recv, params) = open_transfer(config_dir, host, request, opts).await?;
+
+    let state = progress_ui::TransferState::new(false);
+    state.set_no_progress(quiet);
+    let render_handle = progress_ui::spawn_render_loop(state.clone());
+    let summary = transfer::client_pull_copy(&mut send, &mut recv, &effective_dest, &state, &params).await?;
+    state.mark_finished();
+    let _ = render_handle.await;
+    if !emit_transfer_summary_json(&summary) {
+        eprintln!("{summary}");
+    }
+    Ok(())
+}
+
+async fn cmd_sync(
+    config_dir: &std::path::Path,
+    flags: SyncFlags,
+    opts: TransferOptions,
+    paths: &[String],
+) -> Result<()> {
+    let (sources, dest) = paths.split_at(paths.len() - 1);
+    let dest = &dest[0];
+    if sources.len() > 1 && flags.delete && sources.iter().any(|s| path_text(s).ends_with('/')) {
+        anyhow::bail!(
+            "--delete with several sources merged into one destination (a trailing '/') would delete each other's files; sync them one at a time"
+        );
+    }
+    if flags.dry_run {
+        eprintln!("DRY RUN \u{2014} no files will be transferred");
+    }
+    let dest_spec = transfer::parse_path_spec(dest);
+    for source in sources {
+        let source_spec = transfer::parse_path_spec(source);
+        match (&source_spec, &dest_spec) {
+            (PathSpec::Local(local), PathSpec::Remote { host, path }) => {
+                sync_push(config_dir, flags, local, source.ends_with('/'), host, path, opts.clone()).await?;
+            }
+            (PathSpec::Remote { host, path }, PathSpec::Local(local)) => {
+                sync_pull(config_dir, flags, host, path, local, opts.clone()).await?;
+            }
+            (PathSpec::Remote { host, path }, PathSpec::Remote { host: dhost, path: dpath }) => {
+                // Relay through a local scratch copy. The pull leg is a plain
+                // filtered fetch; deletes, backups and dry-run belong to the
+                // push leg that touches the real destination.
+                if opts.remove_source_files {
+                    anyhow::bail!("--remove-source-files is not supported for remote-to-remote syncs");
                 }
+                let relay = RelayDir::new()?;
+                let pull_flags = SyncFlags { delete: false, dry_run: false, itemize: false, stats: false, ..flags };
+                let pull_opts = TransferOptions {
+                    backup: false,
+                    backup_dir: None,
+                    suffix: None,
+                    max_delete: None,
+                    delete_excluded: false,
+                    // What to send is decided against the real destination.
+                    update: false,
+                    existing: false,
+                    ignore_existing: false,
+                    ..opts.clone()
+                };
+                sync_pull(config_dir, pull_flags, host, path, &relay.0, pull_opts).await?;
+                // `host:dir` landed as relay/dir, `host:dir/` as relay's contents.
+                let staged = if path.ends_with('/') {
+                    relay.0.clone()
+                } else {
+                    relay.0.join(std::path::Path::new(path).file_name().unwrap_or_default())
+                };
+                let push_opts = TransferOptions { files_from: None, ..opts.clone() };
+                sync_push(config_dir, flags, &staged, path.ends_with('/'), dhost, dpath, push_opts).await?;
+            }
+            (PathSpec::Local(_), PathSpec::Local(_)) => {
+                anyhow::bail!("one side must be remote (use host:path notation)");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn sync_push(
+    config_dir: &std::path::Path,
+    flags: SyncFlags,
+    local_dir: &std::path::Path,
+    source_has_trailing_slash: bool,
+    host: &str,
+    remote_path: &str,
+    opts: TransferOptions,
+) -> Result<()> {
+    let SyncFlags { delete, dry_run, itemize, stats, no_progress } = flags;
+    if !local_dir.is_dir() {
+        anyhow::bail!("sync source must be a directory: {}", local_dir.display());
+    }
+
+    // rsync convention: no trailing slash on source → sync the directory
+    // itself into dest (creating dest/source_name/). Trailing slash →
+    // sync the *contents* into dest.
+    let effective_remote = if !source_has_trailing_slash {
+        if let Some(dir_name) = local_dir.file_name() {
+            let name = dir_name.to_string_lossy();
+            if remote_path.ends_with('/') {
+                format!("{}{}", remote_path, name)
             } else {
-                remote_path.to_string()
+                format!("{}/{}", remote_path, name)
             }
         } else {
             remote_path.to_string()
-        };
-
-        let request = TransferRequest {
-            mode: TransferMode::Sync,
-            direction: TransferDirection::Push,
-            remote_path: effective_remote.clone(),
-            delete_extraneous: delete,
-            dry_run,
-        };
-
-        let (_resolved, mut send, mut recv) = mux::connect_to_host(
-            config_dir, host, None,
-            &ClientMessage::RequestTransfer(request.clone()),
-        ).await?;
-
-        let params = transfer::negotiate_client(&mut send, &mut recv).await?;
-
-        // Print rsync-style header
-        eprintln!(
-            "sending file list to {}:{}",
-            host, effective_remote,
-        );
-
-        // Phase 1: negotiate (get plan + local/remote entries for itemize)
-        let negotiation = transfer::client_push_sync_negotiate(
-            &mut send,
-            &mut recv,
-            &local_dir,
-            &request,
-            params.chunked_listing(),
-        )
-        .await?;
-
-        // Check if nothing to do
-        if negotiation.plan.files_to_send.is_empty()
-            && negotiation.plan.files_to_delete.is_empty()
-            && !dry_run
-        {
-            // Read host's Done
-            let msg: TransferMsg = proto::read_message(&mut recv).await?;
-            match msg {
-                TransferMsg::Done => {}
-                other => tracing::warn!("expected Done from host, got: {other:?}"),
-            }
-            eprintln!("Already up to date.");
-            return Ok(());
-        }
-
-        // Compute itemize map if requested
-        let itemize_map = if itemize {
-            itemize::compute_itemize_map(
-                &negotiation.plan.files_to_send,
-                &negotiation.remote_entries,
-                true, // is_push
-            )
-        } else {
-            std::collections::HashMap::new()
-        };
-
-        // Dry run with -i: print itemize strings and exit
-        if dry_run && itemize {
-            for entry in &negotiation.plan.files_to_send {
-                if let Some(change_str) = itemize_map.get(&entry.path) {
-                    if entry.is_dir {
-                        eprintln!("{} {}/", change_str, entry.path);
-                    } else {
-                        eprintln!("{} {}", change_str, entry.path);
-                    }
-                }
-            }
-            for path in &negotiation.plan.files_to_delete {
-                eprintln!("*deleting   {}", path);
-            }
-        }
-
-        let total_file_count = negotiation.plan.files_to_send
-            .iter()
-            .filter(|e| !e.is_dir && !e.is_symlink)
-            .count();
-        let existing_dirs: HashSet<String> = negotiation.remote_entries
-            .iter()
-            .filter(|e| e.is_dir)
-            .map(|e| e.path.clone())
-            .collect();
-
-        let state = progress_ui::TransferState::with_mode(
-            true,
-            progress_ui::DisplayMode::Rsync,
-            total_file_count,
-            existing_dirs,
-        );
-        state.set_itemize_map(itemize_map);
-        state.set_no_progress(no_progress);
-        let render_handle = progress_ui::spawn_render_loop(state.clone());
-
-        let summary = transfer::client_push_sync_transfer(
-            &mut send, &mut recv, &local_dir, &request, negotiation, &state, &params,
-        ).await?;
-        state.mark_finished();
-        let _ = render_handle.await;
-        if !emit_transfer_summary_json(&summary) {
-            eprintln!("{}", summary.format_rsync());
-            if stats {
-                eprintln!("\n{}", summary.format_stats());
-            }
         }
     } else {
-        // Pull sync: remote -> local
-        let (host, remote_path) = match &source_spec {
-            PathSpec::Remote { host, path } => (host.as_str(), path.as_str()),
-            _ => unreachable!(),
-        };
-        let local_dir = match &dest_spec {
-            PathSpec::Local(p) => p.clone(),
-            _ => unreachable!(),
-        };
+        remote_path.to_string()
+    };
 
-        // rsync convention: no trailing slash → sync the directory itself,
-        // trailing slash → sync the contents into dest.
-        let effective_dir = if !remote_path.ends_with('/') && local_dir.is_dir() {
-            let dir_name = std::path::Path::new(remote_path)
-                .file_name()
-                .unwrap_or_default();
-            if !dir_name.is_empty() {
-                let nested = local_dir.join(dir_name);
-                std::fs::create_dir_all(&nested)?;
-                nested
-            } else {
-                local_dir.clone()
-            }
-        } else {
-            local_dir.clone()
-        };
+    let request = TransferRequest {
+        mode: TransferMode::Sync,
+        direction: TransferDirection::Push,
+        remote_path: effective_remote.clone(),
+        delete_extraneous: delete,
+        dry_run,
+    };
+    let (mut send, mut recv, params) = open_transfer(config_dir, host, request.clone(), opts).await?;
 
-        let request = TransferRequest {
-            mode: TransferMode::Sync,
-            direction: TransferDirection::Pull,
-            remote_path: remote_path.to_string(),
-            delete_extraneous: delete,
-            dry_run,
-        };
+    // Print rsync-style header
+    eprintln!("sending file list to {}:{}", host, effective_remote);
 
-        let (_resolved, mut send, mut recv) = mux::connect_to_host(
-            config_dir, host, None,
-            &ClientMessage::RequestTransfer(request.clone()),
-        ).await?;
+    // Phase 1: negotiate (get plan + local/remote entries for itemize)
+    let negotiation =
+        transfer::client_push_sync_negotiate(&mut send, &mut recv, local_dir, &request, &params).await?;
+    if negotiation.plan.deletes_withheld > 0 {
+        eprintln!(
+            "--max-delete: {} deletion(s) skipped",
+            negotiation.plan.deletes_withheld
+        );
+    }
 
-        let params = transfer::negotiate_client(&mut send, &mut recv).await?;
+    // Check if nothing to do
+    if negotiation.plan.files_to_send.is_empty()
+        && negotiation.plan.files_to_delete.is_empty()
+        && !dry_run
+    {
+        // Read host's Done
+        let msg: TransferMsg = proto::read_message(&mut recv).await?;
+        match msg {
+            TransferMsg::Done => {}
+            other => tracing::warn!("expected Done from host, got: {other:?}"),
+        }
+        eprintln!("Already up to date.");
+        return Ok(());
+    }
 
-        // Phase 1: plan exchange (before progress UI so no "0/0 files" flash)
-        let plan = transfer::client_pull_sync_negotiate(
-            &mut send,
-            &mut recv,
-            &effective_dir,
-            params.chunked_listing(),
+    // Compute itemize map if requested
+    let itemize_map = if itemize {
+        itemize::compute_itemize_map(
+            &negotiation.plan.files_to_send,
+            &negotiation.remote_entries,
+            true, // is_push
         )
-        .await?;
+    } else {
+        std::collections::HashMap::new()
+    };
 
-        if plan.files_to_send.is_empty() && plan.files_to_delete.is_empty() && !plan.dry_run {
-            // Nothing to transfer — still need to complete the protocol:
-            // send PlanAck, host sends Done (0 files), we read it, send Done back.
-            proto::write_message(&mut send, &TransferMsg::PlanAck { proceed: true }).await?;
-            // Host sends 0 files then Done — read it
-            let msg: TransferMsg = proto::read_message(&mut recv).await?;
-            match msg {
-                TransferMsg::Done => {}
-                other => tracing::warn!("expected Done, got: {other:?}"),
-            }
-            let _ = proto::write_message(&mut send, &TransferMsg::Done).await;
-            eprintln!("Already up to date.");
-        } else {
-            // Compute itemize map if requested: walk local dir for comparison
-            let itemize_map = if itemize {
-                let local_entries = if effective_dir.is_dir() {
-                    hop_core::transfer::listing::walk_directory(&effective_dir)
-                        .unwrap_or_default()
+    // Dry run with -i: print itemize strings and exit
+    if dry_run && itemize {
+        for entry in &negotiation.plan.files_to_send {
+            if let Some(change_str) = itemize_map.get(&entry.path) {
+                if entry.is_dir {
+                    eprintln!("{} {}/", change_str, entry.path);
                 } else {
-                    Vec::new()
-                };
-                itemize::compute_itemize_map(
-                    &plan.files_to_send,
-                    &local_entries,
-                    false, // is_pull
-                )
-            } else {
-                std::collections::HashMap::new()
-            };
-
-            // Dry run with -i: print itemize strings and exit early from display
-            if dry_run && itemize {
-                for entry in &plan.files_to_send {
-                    if let Some(change_str) = itemize_map.get(&entry.path) {
-                        if entry.is_dir {
-                            eprintln!("{} {}/", change_str, entry.path);
-                        } else {
-                            eprintln!("{} {}", change_str, entry.path);
-                        }
-                    }
-                }
-                for path in &plan.files_to_delete {
-                    eprintln!("*deleting   {}", path);
+                    eprintln!("{} {}", change_str, entry.path);
                 }
             }
-
-            // Compute existing dirs from plan (suppress from rsync output)
-            let existing_dirs: HashSet<String> = plan
-                .files_to_send
-                .iter()
-                .filter(|e| e.is_dir && effective_dir.join(&e.path).is_dir())
-                .map(|e| e.path.clone())
-                .collect();
-            let total_file_count = plan
-                .files_to_send
-                .iter()
-                .filter(|e| !e.is_dir && !e.is_symlink)
-                .count();
-
-            // Print rsync-style header
-            eprintln!(
-                "receiving file list from {}:{} \u{2192} {}",
-                host,
-                remote_path,
-                effective_dir.display(),
-            );
-
-            // Phase 2: transfer files (with progress UI)
-            let state = progress_ui::TransferState::with_mode(
-                false,
-                progress_ui::DisplayMode::Rsync,
-                total_file_count,
-                existing_dirs,
-            );
-            state.set_itemize_map(itemize_map);
-            state.set_no_progress(no_progress);
-            let render_handle = progress_ui::spawn_render_loop(state.clone());
-
-            let summary = transfer::client_pull_sync_transfer(
-                &mut send, &mut recv, &effective_dir, plan, &state, &params,
-            )
-            .await?;
-            state.mark_finished();
-            let _ = render_handle.await;
-            if !emit_transfer_summary_json(&summary) {
-                eprintln!("{}", summary.format_rsync());
-                if stats {
-                    eprintln!("\n{}", summary.format_stats());
-                }
-            }
+        }
+        for path in &negotiation.plan.files_to_delete {
+            eprintln!("*deleting   {}", path);
         }
     }
 
+    let total_file_count = negotiation.plan.files_to_send
+        .iter()
+        .filter(|e| !e.is_dir && !e.is_symlink)
+        .count();
+    let existing_dirs: HashSet<String> = negotiation.remote_entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .map(|e| e.path.clone())
+        .collect();
+
+    let state = progress_ui::TransferState::with_mode(
+        true,
+        progress_ui::DisplayMode::Rsync,
+        total_file_count,
+        existing_dirs,
+    );
+    state.set_itemize_map(itemize_map);
+    state.set_no_progress(no_progress);
+    let render_handle = progress_ui::spawn_render_loop(state.clone());
+
+    let summary = transfer::client_push_sync_transfer(
+        &mut send, &mut recv, local_dir, &request, negotiation, &state, &params,
+    ).await?;
+    state.mark_finished();
+    let _ = render_handle.await;
+    if !emit_transfer_summary_json(&summary) {
+        eprintln!("{}", summary.format_rsync());
+        if stats {
+            eprintln!("\n{}", summary.format_stats());
+        }
+    }
+    report_removed(&summary);
+    Ok(())
+}
+
+async fn sync_pull(
+    config_dir: &std::path::Path,
+    flags: SyncFlags,
+    host: &str,
+    remote_path: &str,
+    local_dir: &std::path::Path,
+    opts: TransferOptions,
+) -> Result<()> {
+    let SyncFlags { delete, dry_run, itemize, stats, no_progress } = flags;
+    let max_delete = opts.max_delete;
+
+    // rsync convention: no trailing slash → sync the directory itself,
+    // trailing slash → sync the contents into dest.
+    let effective_dir = if !remote_path.ends_with('/') && local_dir.is_dir() {
+        let dir_name = std::path::Path::new(remote_path)
+            .file_name()
+            .unwrap_or_default();
+        if !dir_name.is_empty() {
+            let nested = local_dir.join(dir_name);
+            if !dry_run {
+                std::fs::create_dir_all(&nested)?;
+            }
+            nested
+        } else {
+            local_dir.to_path_buf()
+        }
+    } else {
+        local_dir.to_path_buf()
+    };
+
+    let request = TransferRequest {
+        mode: TransferMode::Sync,
+        direction: TransferDirection::Pull,
+        remote_path: remote_path.to_string(),
+        delete_extraneous: delete,
+        dry_run,
+    };
+    let (mut send, mut recv, params) = open_transfer(config_dir, host, request, opts).await?;
+
+    // Phase 1: plan exchange (before progress UI so no "0/0 files" flash)
+    let plan =
+        transfer::client_pull_sync_negotiate(&mut send, &mut recv, &effective_dir, dry_run, &params).await?;
+    if max_delete.is_some_and(|m| m > 0 && plan.files_to_delete.len() as u64 >= m) {
+        eprintln!("--max-delete limit reached; further deletions may have been skipped");
+    }
+
+    if plan.files_to_send.is_empty() && plan.files_to_delete.is_empty() && !plan.dry_run {
+        // Nothing to transfer — still need to complete the protocol:
+        // send PlanAck, host sends Done (0 files), we read it, send Done back.
+        proto::write_message(&mut send, &TransferMsg::PlanAck { proceed: true }).await?;
+        // Host sends 0 files then Done — read it
+        let msg: TransferMsg = proto::read_message(&mut recv).await?;
+        match msg {
+            TransferMsg::Done => {}
+            other => tracing::warn!("expected Done, got: {other:?}"),
+        }
+        let _ = proto::write_message(&mut send, &TransferMsg::Done).await;
+        eprintln!("Already up to date.");
+        return Ok(());
+    }
+
+    // Compute itemize map if requested: walk local dir for comparison
+    let itemize_map = if itemize {
+        let local_entries = if effective_dir.is_dir() {
+            hop_core::transfer::listing::walk_directory(&effective_dir)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        itemize::compute_itemize_map(
+            &plan.files_to_send,
+            &local_entries,
+            false, // is_pull
+        )
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    // Dry run with -i: print itemize strings and exit early from display
+    if dry_run && itemize {
+        for entry in &plan.files_to_send {
+            if let Some(change_str) = itemize_map.get(&entry.path) {
+                if entry.is_dir {
+                    eprintln!("{} {}/", change_str, entry.path);
+                } else {
+                    eprintln!("{} {}", change_str, entry.path);
+                }
+            }
+        }
+        for path in &plan.files_to_delete {
+            eprintln!("*deleting   {}", path);
+        }
+    }
+
+    // Compute existing dirs from plan (suppress from rsync output)
+    let existing_dirs: HashSet<String> = plan
+        .files_to_send
+        .iter()
+        .filter(|e| e.is_dir && effective_dir.join(&e.path).is_dir())
+        .map(|e| e.path.clone())
+        .collect();
+    let total_file_count = plan
+        .files_to_send
+        .iter()
+        .filter(|e| !e.is_dir && !e.is_symlink)
+        .count();
+
+    // Print rsync-style header
+    eprintln!(
+        "receiving file list from {}:{} \u{2192} {}",
+        host,
+        remote_path,
+        effective_dir.display(),
+    );
+
+    // Phase 2: transfer files (with progress UI)
+    let state = progress_ui::TransferState::with_mode(
+        false,
+        progress_ui::DisplayMode::Rsync,
+        total_file_count,
+        existing_dirs,
+    );
+    state.set_itemize_map(itemize_map);
+    state.set_no_progress(no_progress);
+    let render_handle = progress_ui::spawn_render_loop(state.clone());
+
+    let summary = transfer::client_pull_sync_transfer(
+        &mut send, &mut recv, &effective_dir, plan, &state, &params,
+    )
+    .await?;
+    state.mark_finished();
+    let _ = render_handle.await;
+    if !emit_transfer_summary_json(&summary) {
+        eprintln!("{}", summary.format_rsync());
+        if stats {
+            eprintln!("\n{}", summary.format_stats());
+        }
+    }
     Ok(())
 }
 
@@ -5087,6 +5640,24 @@ async fn cmd_fleet(
             };
             fleet_search::run_sources(host_config_dir, user_config_dir, &selector, include_offline, window)
                 .await
+        }
+        FleetAction::Onboard {
+            host,
+            profile,
+            dry_run,
+            check_only,
+            allow_classical_migrate,
+        } => {
+            onboard::run(
+                user_config_dir,
+                &host,
+                &profile,
+                dry_run,
+                check_only,
+                allow_classical_migrate,
+                agent_out::json_mode(),
+            )
+            .await
         }
     }
 }
@@ -7101,8 +7672,22 @@ fn set_host_config_value(config_dir: &std::path::Path, key: &str, value: &str) -
                 format!("prune_after set to {secs}s (auto-evict members idle this long)")
             }
         }
+        "pq_auth" | "pq-auth" => {
+            let mode = hop_core::pq::PqAuthMode::parse(value).ok_or_else(|| {
+                anyhow::anyhow!("invalid pq_auth '{value}'. Valid values: pq_required, hybrid_migrate")
+            })?;
+            cfg.pq_auth = mode.as_str().to_string();
+            format!("pq_auth set to {}", mode.as_str())
+        }
+        "pq_kex" | "pq-kex" => {
+            let mode = hop_core::pq::PqKexMode::parse(value).ok_or_else(|| {
+                anyhow::anyhow!("invalid pq_kex '{value}'. Valid values: pq_required, pq_prefer")
+            })?;
+            cfg.pq_kex = mode.as_str().to_string();
+            format!("pq_kex set to {}", mode.as_str())
+        }
         _ => anyhow::bail!(
-            "Unknown config key '{key}'. Valid keys: session_timeout, max_sessions, vpn, tags, default_role, require_explicit_access, prune_after"
+            "Unknown config key '{key}'. Valid keys: session_timeout, max_sessions, vpn, tags, default_role, require_explicit_access, prune_after, pq_auth, pq_kex"
         ),
     };
     cfg.save(config_dir)?;
@@ -7396,6 +7981,7 @@ fn cmd_acl_policy(action: cli::AclPolicyAction, config_dir: &std::path::Path) ->
                 vpn_endpoint: None,
                 site_id: None,
                 sandbox: Default::default(),
+                ml_dsa_pub: None,
             };
             let roles = RolesStore::load(config_dir)?.roles;
             let mut host_tags = std::collections::HashMap::new();
@@ -7604,8 +8190,13 @@ fn leave_warren(config_dir: &std::path::Path, yes: bool, no_backup: bool) -> Res
         }
     }
 
-    // Stop the daemon so it releases the store and stops re-publishing the vIP.
-    if system_daemon_installed() {
+    // Stop the system daemon only when leaving the system config dir (never when
+    // targeting a custom/test --config dir, which would otherwise prompt for sudo).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let is_system_dir = config_dir == hop_core::config::system_config_dir();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let is_system_dir = false;
+    if is_system_dir && system_daemon_installed() {
         #[cfg(target_os = "macos")]
         let _ = std::process::Command::new("sudo")
             .args(["launchctl", "bootout", "system/com.hop.daemon"])
@@ -8052,6 +8643,11 @@ fn cmd_peers(action: Option<PeersAction>, host_config_dir: &std::path::Path, use
                     .peers
                     .iter()
                     .map(|p| {
+                        let pq_fp = p
+                            .ml_dsa_pub
+                            .as_deref()
+                            .and_then(|b64| hop_core::pq::MlDsaPublicKey::from_b64(b64).ok())
+                            .map(|k| k.fingerprint());
                         serde_json::json!({
                             "node_id": p.node_id,
                             "name": p.name,
@@ -8059,6 +8655,8 @@ fn cmd_peers(action: Option<PeersAction>, host_config_dir: &std::path::Path, use
                             "username": p.username,
                             "authorized_at": p.authorized_at,
                             "last_seen": p.last_seen,
+                            "pq_auth": if pq_fp.is_some() { "ML-DSA-65" } else { "unpinned" },
+                            "ml_dsa_fingerprint": pq_fp,
                         })
                     })
                     .collect();
@@ -8066,10 +8664,17 @@ fn cmd_peers(action: Option<PeersAction>, host_config_dir: &std::path::Path, use
                     .hosts
                     .iter()
                     .map(|h| {
+                        let pq_fp = h
+                            .ml_dsa_pub
+                            .as_deref()
+                            .and_then(|b64| hop_core::pq::MlDsaPublicKey::from_b64(b64).ok())
+                            .map(|k| k.fingerprint());
                         serde_json::json!({
                             "node_id": h.node_id,
                             "name": h.name,
                             "added_at": h.added_at,
+                            "pq_auth": if pq_fp.is_some() { "ML-DSA-65" } else { "unpinned" },
+                            "ml_dsa_fingerprint": pq_fp,
                         })
                     })
                     .collect();
@@ -8095,8 +8700,14 @@ fn cmd_peers(action: Option<PeersAction>, host_config_dir: &std::path::Path, use
                         PeerRole::Creator => " [creator]",
                         PeerRole::Peer => "",
                     };
+                    let pq_info = peer
+                        .ml_dsa_pub
+                        .as_deref()
+                        .and_then(|b64| hop_core::pq::MlDsaPublicKey::from_b64(b64).ok())
+                        .map(|k| format!(", pq: ML-DSA-65 ({})", k.fingerprint()))
+                        .unwrap_or_else(|| ", pq: unpinned".to_string());
                     println!(
-                        "  {} ({}){role_info} - authorized: {}, last seen: {}{user_info}",
+                        "  {} ({}){role_info} - authorized: {}, last seen: {}{user_info}{pq_info}",
                         &peer.node_id[..10],
                         peer.name,
                         peer.authorized_at,
@@ -8553,6 +9164,37 @@ mod tests {
     }
 
     // --- __sandbox-shell clap parsing test (Bug 2 regression) ---
+
+    #[test]
+    fn transfer_filter_rules_keep_command_line_order() {
+        let argv = [
+            "hop", "sync", "--include", "*.rs", "-f", "+ */", "--exclude", "*",
+            "-F", "-C", "src/", "host:dst",
+        ];
+        let cli = Cli::try_parse_from(argv).expect("parses");
+        let Command::Sync { transfer, cvs_short, .. } = cli.command else { panic!("not sync") };
+        let rules = ordered_filter_rules_from(argv, "sync", &transfer, cvs_short).unwrap();
+        assert_eq!(&rules[..4], &["+ *.rs", "+ */", "- *", ": .rsync-filter"]);
+        // -C appends the CVS set after the user's own rules.
+        assert!(rules[4..].contains(&"- .git/".to_string()));
+        assert_eq!(rules.last().unwrap(), ":- .cvsignore");
+
+        let plain = ["hop", "sync", "a/", "host:b"];
+        let cli = Cli::try_parse_from(plain).unwrap();
+        let Command::Sync { transfer, .. } = cli.command else { panic!() };
+        assert!(ordered_filter_rules_from(plain, "sync", &transfer, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cp_and_sync_accept_rsync_and_scp_flag_spellings() {
+        for argv in [
+            &["hop", "cp", "-rpC3", "-l", "800", "--exclude", "x", "a", "b", "host:c"][..],
+            &["hop", "sync", "-avzPn", "-u", "--existing", "-W", "--max-delete", "3", "-b", "--suffix", ".bak", "a/", "host:b"][..],
+            &["hop", "sync", "-rlptgoD", "-c", "--delete-after", "--bwlimit", "1M", "-Lx", "a", "b/", "host:c"][..],
+        ] {
+            Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        }
+    }
 
     #[test]
     fn sandbox_shell_clap_parses() {

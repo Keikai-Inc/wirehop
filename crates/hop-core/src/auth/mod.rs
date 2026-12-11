@@ -159,12 +159,7 @@ fn record_unauthorized(remote_id: &PublicKey) {
     );
 }
 
-/// Host-side: authenticate an incoming connection.
-///
-/// Reads the first message from the client. If it's an `AuthResponse` (invite flow),
-/// verifies the secret. If it's a `RequestShell`, checks the authorized peers list.
-/// `protocol_version` is the negotiated ALPN version; on hop/4+ a successful
-/// invite redemption answers with `AuthResultV2` carrying the invite's grant.
+/// Host-side: authenticate an incoming connection (legacy wrapper without PQ metadata).
 pub async fn authenticate_client(
     send: &mut SendStream,
     recv: &mut RecvStream,
@@ -173,10 +168,46 @@ pub async fn authenticate_client(
     netdoc: Option<&crate::netdoc::NetDoc>,
     protocol_version: u8,
 ) -> Result<(AuthOutcome, Option<ClientMessage>)> {
-    let peers = PeersStore::load(config_dir)?;
+    authenticate_client_with_pq(
+        send,
+        recv,
+        remote_id,
+        config_dir,
+        netdoc,
+        protocol_version,
+        None,
+        None,
+        None,
+    )
+    .await
+}
 
-    // Read the first message from the client
-    let msg: ClientMessage = proto::read_message(recv).await?;
+/// Host-side: authenticate an incoming connection with optional pre-verified
+/// `ML-DSA-65` public key, optional already-read first message (when a legacy
+/// classical peer connected under `pq_auth=hybrid_migrate`), and negotiated
+/// [`crate::pq::PqSessionInfo`] for audit logging.
+#[allow(clippy::too_many_arguments)]
+pub async fn authenticate_client_with_pq(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    remote_id: &PublicKey,
+    config_dir: &Path,
+    netdoc: Option<&crate::netdoc::NetDoc>,
+    protocol_version: u8,
+    pq_verified_pub: Option<&crate::pq::MlDsaPublicKey>,
+    pre_read_msg: Option<ClientMessage>,
+    pq_session: Option<&crate::pq::PqSessionInfo>,
+) -> Result<(AuthOutcome, Option<ClientMessage>)> {
+    let peers = PeersStore::load(config_dir)?;
+    let pq_audit_tag = pq_session
+        .map(|s| format!("kex={} pq_auth={}", s.kex_group, s.auth_label()))
+        .unwrap_or_default();
+
+    // Read the first message from the client (or reuse the one already read by the PQ gate)
+    let msg: ClientMessage = match pre_read_msg {
+        Some(m) => m,
+        None => proto::read_message(recv).await?,
+    };
 
     match &msg {
         ClientMessage::AuthResponse { secret } => {
@@ -234,6 +265,9 @@ pub async fn authenticate_client(
                     let entry = peers.peers.iter_mut().find(|p| p.node_id == remote_id.to_string());
                     if let Some(p) = entry {
                         p.role_name = consumed.role_name.clone();
+                        if let Some(pk) = pq_verified_pub {
+                            p.ml_dsa_pub = Some(pk.to_b64());
+                        }
                         Some(p.clone())
                     } else {
                         None
@@ -293,7 +327,11 @@ pub async fn authenticate_client(
                     )
                     .actor(remote_id.to_string())
                     .user_opt(consumed.username.as_deref())
-                    .detail(format!("role={:?} tier={} invite={}", consumed.role, consumed.tier.as_str(), consumed.id)),
+                    .detail(if pq_audit_tag.is_empty() {
+                        format!("role={:?} tier={} invite={}", consumed.role, consumed.tier.as_str(), consumed.id)
+                    } else {
+                        format!("role={:?} tier={} invite={} {}", consumed.role, consumed.tier.as_str(), consumed.id, pq_audit_tag)
+                    }),
                 );
                 Ok((AuthOutcome::InviteAccepted { username: consumed.username, role: consumed.role, sandbox: consumed.sandbox }, None))
             } else {
@@ -354,16 +392,28 @@ pub async fn authenticate_client(
                 let role = peers.peer_role(remote_id);
                 let sandbox = peers.peer_sandbox(remote_id);
                 // Under the store lock, on a fresh read (see the redemption above).
-                PeersStore::update(config_dir, |peers| peers.update_last_seen(remote_id))?;
-                crate::audit::record(
-                    crate::audit::AuditEvent::new(
-                        crate::audit::AuditCategory::Connection,
-                        "connection.authorized",
-                        crate::audit::AuditOutcome::Allow,
-                    )
-                    .actor(remote_id.to_string())
-                    .user_opt(username.as_deref()),
-                );
+                // Also pin the peer's verified ML-DSA-65 pubkey if not yet pinned
+                // (e.g. a peer upgrading from hybrid_migrate to PQ).
+                let pq_b64 = pq_verified_pub.map(|k| k.to_b64());
+                PeersStore::update(config_dir, |peers| {
+                    if let Some(b64) = pq_b64.as_ref()
+                        && peers.peer_ml_dsa_pub(remote_id).is_none()
+                    {
+                        peers.set_peer_ml_dsa_pub(remote_id, b64.clone());
+                    }
+                    peers.update_last_seen(remote_id)
+                })?;
+                let mut ev = crate::audit::AuditEvent::new(
+                    crate::audit::AuditCategory::Connection,
+                    "connection.authorized",
+                    crate::audit::AuditOutcome::Allow,
+                )
+                .actor(remote_id.to_string())
+                .user_opt(username.as_deref());
+                if !pq_audit_tag.is_empty() {
+                    ev = ev.detail(pq_audit_tag.clone());
+                }
+                crate::audit::record(ev);
                 Ok((AuthOutcome::Authorized { username, role, sandbox }, Some(msg)))
             } else if let Some(nd) = netdoc {
                 let remote_hex = remote_id.to_string();
@@ -373,6 +423,11 @@ pub async fn authenticate_client(
                     Ok((AuthOutcome::Rejected, None))
                 } else if let Some(dp) = nd.get_peer(&remote_hex).await.ok().flatten() {
                     tracing::info!("Authorized peer {} via netdoc replica", remote_id.fmt_short());
+                    let detail = if pq_audit_tag.is_empty() {
+                        "via netdoc replica".to_string()
+                    } else {
+                        format!("via netdoc replica {pq_audit_tag}")
+                    };
                     crate::audit::record(
                         crate::audit::AuditEvent::new(
                             crate::audit::AuditCategory::Connection,
@@ -381,7 +436,7 @@ pub async fn authenticate_client(
                         )
                         .actor(remote_id.to_string())
                         .user_opt(dp.username.as_deref())
-                        .detail("via netdoc replica"),
+                        .detail(detail),
                     );
                     Ok((
                         AuthOutcome::Authorized {

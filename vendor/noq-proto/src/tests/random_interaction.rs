@@ -1,17 +1,15 @@
-use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
-    sync::Arc,
-};
+use alloc::{vec, vec::Vec};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 use bytes::Bytes;
 use test_strategy::Arbitrary;
-use tracing::{debug, trace};
+use tracing::{debug, error, info, trace};
 
 use crate::{
-    Connection, ConnectionHandle, Dir, FourTuple, PathId, PathStatus, Side, StreamId,
-    TransportConfig,
-    tests::{Pair, TestEndpoint, client_config},
+    ClientConfig, Connection, ConnectionHandle, Dir, FourTuple, PathId, PathStatus, Side, StreamId,
 };
+
+use super::util::{Pair, Routing, TestEndpoint};
 
 #[derive(Debug, Clone, Copy, Arbitrary)]
 pub(super) enum TestOp {
@@ -125,39 +123,52 @@ impl TestOp {
                 debug!(len = pair.server.inbound.len(), "dropping inbound");
                 pair.server.inbound.clear();
             }
-            Self::ReorderInbound { side: Side::Client } => {
-                let item = pair.client.inbound.pop_front()?;
-                pair.client.inbound.push_back(item);
-            }
-            Self::ReorderInbound { side: Side::Server } => {
-                let item = pair.server.inbound.pop_front()?;
-                pair.server.inbound.push_back(item);
-            }
+            Self::ReorderInbound { side: Side::Client } => pair.client.inbound.reorder(),
+            Self::ReorderInbound { side: Side::Server } => pair.server.inbound.reorder(),
             Self::ForceKeyUpdate { side: Side::Client } => client.conn(pair)?.force_key_update(),
             Self::ForceKeyUpdate { side: Side::Server } => server.conn(pair)?.force_key_update(),
             Self::PassiveMigration {
                 side: Side::Client,
                 addr_idx,
-            } => {
-                let routes = pair.routes.as_mut()?;
-                routes.sim_client_migration(addr_idx, inc_last_addr_octet);
-            }
+            } => match pair.routes {
+                Routing::Basic(ref mut routes) => {
+                    routes.passive_migration(Side::Client);
+                }
+                Routing::SimpleFirewall(_) => unimplemented!(),
+                Routing::ManyToMany(ref mut routes) => {
+                    routes.sim_client_migration(addr_idx, inc_last_addr_octet);
+                }
+                Routing::BwLimited(_) => unimplemented!(),
+            },
             Self::PassiveMigration {
                 side: Side::Server,
                 addr_idx,
-            } => {
-                let routes = pair.routes.as_mut()?;
-                routes.sim_server_migration(addr_idx, inc_last_addr_octet);
-            }
+            } => match pair.routes {
+                Routing::Basic(ref mut routes) => {
+                    routes.passive_migration(Side::Server);
+                }
+                Routing::SimpleFirewall(_) => unimplemented!(),
+                Routing::ManyToMany(ref mut routes) => {
+                    routes.sim_server_migration(addr_idx, inc_last_addr_octet);
+                }
+                Routing::BwLimited(_) => unimplemented!(),
+            },
             Self::OpenPath {
                 side,
                 status,
                 addr_idx,
             } => {
-                let routes = pair.routes.as_ref()?;
-                let remote = match side {
-                    Side::Client => routes.server_addr(addr_idx)?,
-                    Side::Server => routes.client_addr(addr_idx)?,
+                let remote = match pair.routes {
+                    Routing::Basic(ref routes) => match side {
+                        Side::Client => routes.server_addr,
+                        Side::Server => routes.client_addr,
+                    },
+                    Routing::SimpleFirewall(_) => unimplemented!(),
+                    Routing::ManyToMany(ref routes) => match side {
+                        Side::Client => routes.server_addr(addr_idx)?,
+                        Side::Server => routes.client_addr(addr_idx)?,
+                    },
+                    Routing::BwLimited(_) => unimplemented!(),
                 };
                 let state = match side {
                     Side::Client => client,
@@ -168,7 +179,9 @@ impl TestOp {
                     remote,
                     local_ip: None,
                 };
-                conn.open_path(network_path, status, now).ok();
+                conn.open_path(network_path, status, now)
+                    .inspect_err(|err| error!(?err, "OpenPath failed"))
+                    .ok();
             }
             Self::ClosePath {
                 side,
@@ -181,7 +194,9 @@ impl TestOp {
                 };
                 let conn = state.conn(pair)?;
                 let path_id = get_path_id(conn, path_idx)?;
-                conn.close_path(now, path_id, error_code.into()).ok();
+                conn.close_path(now, path_id, error_code.into())
+                    .inspect_err(|err| error!(?err, "ClosePath failed"))
+                    .ok();
             }
             Self::PathSetStatus {
                 side,
@@ -194,7 +209,9 @@ impl TestOp {
                 };
                 let conn = state.conn(pair)?;
                 let path_id = get_path_id(conn, path_idx)?;
-                conn.set_path_status(path_id, status).ok();
+                conn.set_path_status(path_id, status)
+                    .inspect_err(|err| error!(?err, "PathSetStatus failed"))
+                    .ok();
             }
             Self::StreamOp { side, stream_op } => {
                 let state = match side {
@@ -212,17 +229,26 @@ impl TestOp {
                 conn.close(now, error_code.into(), Bytes::new());
             }
             Self::AddHpAddr { side, addr_idx } => {
-                let routes = pair.routes.as_ref()?;
-                let address = match side {
-                    Side::Client => routes.client_addr(addr_idx)?,
-                    Side::Server => routes.server_addr(addr_idx)?,
+                let address = match pair.routes {
+                    Routing::Basic(ref routes) => match side {
+                        Side::Client => routes.client_addr,
+                        Side::Server => routes.server_addr,
+                    },
+                    Routing::SimpleFirewall(_) => unimplemented!(),
+                    Routing::ManyToMany(ref routes) => match side {
+                        Side::Client => routes.client_addr(addr_idx)?,
+                        Side::Server => routes.server_addr(addr_idx)?,
+                    },
+                    Routing::BwLimited(_) => unimplemented!(),
                 };
                 let state = match side {
                     Side::Client => client,
                     Side::Server => server,
                 };
                 let conn = state.conn(pair)?;
-                conn.add_nat_traversal_address(address).ok();
+                conn.add_nat_traversal_address(address)
+                    .inspect_err(|err| error!(?err, "AddHpAddr failed"))
+                    .ok();
             }
             Self::InitiateHpRound { side } => {
                 let state = match side {
@@ -230,7 +256,10 @@ impl TestOp {
                     Side::Server => server,
                 };
                 let conn = state.conn(pair)?;
-                let addrs = conn.initiate_nat_traversal_round(now).ok()?;
+                let addrs = conn
+                    .initiate_nat_traversal_round(now)
+                    .inspect_err(|err| error!(?err, "InitiateHpRound failed"))
+                    .ok()?;
                 trace!(?addrs, "initiating NAT Traversal");
             }
         }
@@ -241,7 +270,8 @@ impl TestOp {
 impl StreamOp {
     fn run(self, pair: &mut Pair, state: &mut State) -> Option<()> {
         let conn = state.conn(pair)?;
-        // We generally ignore application-level errors. It's legal to call these APIs, so we do. We don't expect them to work all the time.
+        // We generally ignore application-level errors. It's legal to call these APIs, so we do. We
+        // don't expect them to work all the time.
         match self {
             Self::Open(kind) => state.send_streams.extend(conn.streams().open(kind)),
             Self::Send { stream, num_bytes } => {
@@ -324,18 +354,16 @@ fn inc_last_addr_octet(addr: SocketAddr) -> SocketAddr {
 pub(super) fn run_random_interaction(
     pair: &mut Pair,
     interactions: Vec<TestOp>,
-    transport_config: TransportConfig,
+    client_config: ClientConfig,
 ) -> (ConnectionHandle, ConnectionHandle) {
-    let mut client_cfg = client_config();
-    client_cfg.transport = Arc::new(transport_config);
-    let (client_ch, server_ch) = pair.connect_with(client_cfg);
+    let (client_ch, server_ch) = pair.connect_with(client_config);
     pair.drive(); // finish establishing the connection;
-    debug!("INTERACTION SETUP FINISHED");
+    info!("INTERACTION SETUP FINISHED");
     let mut client = State::new(Side::Client, client_ch);
     let mut server = State::new(Side::Server, server_ch);
 
     for interaction in interactions {
-        debug!(?interaction, "INTERACTION STEP");
+        info!(?interaction, "INTERACTION STEP");
         interaction.run(pair, &mut client, &mut server);
     }
     (client.handle, server.handle)

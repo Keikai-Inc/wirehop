@@ -63,6 +63,42 @@ impl DirectBackend {
         let (conn, _direct) =
             net::connect_to_host(&self.endpoint, host_id, relay_url).await?;
 
+        let expected_pk = hop_core::config::KnownHostsStore::load(&self.config_dir)
+            .ok()
+            .and_then(|kh| kh.host_ml_dsa_pub(&host_id).map(String::from))
+            .and_then(|b64| hop_core::pq::MlDsaPublicKey::from_b64(&b64).ok());
+        let auth_mode = hop_core::pq::effective_pq_auth_mode(&self.config_dir);
+        let conn = match hop_core::pq::client_pq_handshake(
+            &conn,
+            &self.endpoint.id(),
+            &self.config_dir,
+            expected_pk.as_ref(),
+        )
+        .await
+        {
+            Ok((_pk, info)) => {
+                hop_core::health::note_pq_session(&info);
+                conn
+            }
+            Err(e)
+                if auth_mode == hop_core::pq::PqAuthMode::HybridMigrate
+                    && expected_pk.is_none() =>
+            {
+                tracing::warn!(
+                    "mcp direct: host {} failed PQ auth ({e:#}); retrying classically under hybrid_migrate",
+                    host_id.fmt_short()
+                );
+                conn.close(0u32.into(), b"pq-migrate-retry");
+                let (legacy, _) =
+                    net::connect_to_host(&self.endpoint, host_id, relay_url).await?;
+                legacy
+            }
+            Err(e) => {
+                conn.close(1u32.into(), b"pq-auth-failed");
+                return Err(e.context("MCP direct backend PQ authentication failed"));
+            }
+        };
+
         conns.insert(host_id, conn.clone());
         Ok(conn)
     }

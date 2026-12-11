@@ -86,6 +86,10 @@ pub enum HostMessage {
     },
     /// Answer to [`ClientMessage::Ping`] (hop/4+; appended last).
     Pong,
+    /// Host-side mutual post-quantum peer authentication reply (appended at END
+    /// for bincode compatibility). Carries the host's `ML-DSA-65` (FIPS 204)
+    /// proof + optional Warren PSK MAC bound to the QUIC TLS 1.3 exporter secret.
+    PqAuthServerHello(crate::pq::PqProof),
 }
 
 /// Messages sent from the client to the host.
@@ -169,6 +173,11 @@ pub enum ClientMessage {
     /// not noticed) fails this within a second instead of stalling a session
     /// for minutes.
     Ping,
+    /// Client-side mutual post-quantum peer authentication hello (appended at END
+    /// for bincode compatibility). Sent on bi-stream 0 right after the QUIC
+    /// handshake; carries the client's `ML-DSA-65` (FIPS 204) proof + optional
+    /// Warren PSK MAC bound to the live QUIC TLS 1.3 exporter secret.
+    PqAuthHello(crate::pq::PqProof),
 }
 
 // --- Admin protocol (hop/2+) ---
@@ -662,7 +671,11 @@ const _: () = assert!(DELTA_MIN_FILE_SIZE == hop_transfer::DELTA_MIN_FILE_SIZE);
 ///   140k entries) simply fails, and the sender only sees a broken pipe.
 /// - `2`: listings sent as zstd-compressed `FileListChunk` /
 ///   `TransferPlanChunk` batches, so listing size is bounded for any tree.
-pub const TRANSFER_FEATURES_VERSION: u32 = 2;
+/// - `3`: the client sends exactly one [`TransferMsg::Options`] right after
+///   negotiation, carrying filters, selection and receiver options (see
+///   `transfer::options::TransferOptions`). The host reads it before anything
+///   else in every mode.
+pub const TRANSFER_FEATURES_VERSION: u32 = 3;
 
 /// Entries per listing chunk when both peers are at features version ≥ 2.
 /// A `FileEntry` serializes to roughly 120 B (path-dominated), so 5k entries
@@ -805,6 +818,18 @@ pub enum TransferMsg {
         dry_run: bool,
         last: bool,
     },
+
+    // -- Transfer options (features version >= 3) --
+    //
+    // Appended at the END of the enum (see above). Sent once by the client
+    // immediately after negotiation. The payload is JSON rather than a bincode
+    // struct on purpose: bincode cannot grow fields, JSON can, so a new option
+    // never needs another features-version bump. The client omits options left
+    // at their default, and the host rejects any field it does not know
+    // (`deny_unknown_fields`), so an older host refuses an option it cannot
+    // honour instead of silently ignoring it.
+    /// JSON-encoded `transfer::options::TransferOptions`.
+    Options(String),
 }
 
 /// Metadata for a file/directory entry used in listings and sync comparison.

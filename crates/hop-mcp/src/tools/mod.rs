@@ -20,6 +20,7 @@ pub struct ToolRegistry {
     js_runtime: JsRuntime,
     backend: BoxedBackend,
     datastore: Option<Datastore>,
+    audit_dir: Option<std::path::PathBuf>,
 }
 
 impl ToolRegistry {
@@ -35,7 +36,14 @@ impl ToolRegistry {
             js_runtime,
             backend,
             datastore: None,
+            audit_dir: None,
         }
+    }
+
+    /// Enable secret-scrubbed MCP tool audit logging (`mcp_audit.jsonl`) in `dir`.
+    pub fn with_audit_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.audit_dir = Some(dir);
+        self
     }
 
     /// Set the datastore for data/cron tools and JS bindings.
@@ -58,20 +66,57 @@ impl ToolRegistry {
         tools
     }
 
-    /// Dispatch a tool call.
+    /// Dispatch a tool call, recording a secret-scrubbed audit entry when configured.
     pub async fn call_tool(&self, name: &str, args: Value) -> ToolCallResult {
-        match name {
-            "hop_exec" => hop_exec::call(&self.js_runtime, &self.backend, args).await,
-            "hop_skills" => hop_skills::call(&self.skill_store, args),
+        let started = std::time::Instant::now();
+        let host = args
+            .get("host")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let result = match name {
+            "hop_exec" => hop_exec::call(&self.js_runtime, &self.backend, args.clone()).await,
+            "hop_skills" => hop_skills::call(&self.skill_store, args.clone()),
             "hop_data" => match &self.datastore {
-                Some(ds) => hop_data::call(ds, args),
+                Some(ds) => hop_data::call(ds, args.clone()),
                 None => ToolCallResult::error("Datastore not available. Start hop in host mode to enable data storage."),
             },
             "hop_cron" => match &self.datastore {
-                Some(ds) => hop_cron::call(ds, args),
+                Some(ds) => hop_cron::call(ds, args.clone()),
                 None => ToolCallResult::error("Datastore not available. Start hop in host mode to enable cron jobs."),
             },
             _ => ToolCallResult::error(format!("Unknown tool: {name}")),
+        };
+        if let Some(ref dir) = self.audit_dir {
+            let success = !result.is_error.unwrap_or(false);
+            let summary = result
+                .content
+                .first()
+                .map(|c| {
+                    let s = hop_core::pq::scrub_secrets(&c.text);
+                    s.chars().take(200).collect::<String>()
+                })
+                .unwrap_or_default();
+            let scrubbed_args = serde_json::from_str::<Value>(&hop_core::pq::scrub_secrets(
+                &args.to_string(),
+            ))
+            .unwrap_or(Value::Null);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default();
+            crate::audit::log_entry(
+                dir,
+                &crate::audit::AuditEntry {
+                    timestamp: ts,
+                    tool: name.to_string(),
+                    host,
+                    arguments: scrubbed_args,
+                    result_summary: summary,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    success,
+                },
+            );
         }
+        result
     }
 }

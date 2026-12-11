@@ -1,4 +1,4 @@
-use std::{fmt::Debug, ops::Range};
+use core::{fmt::Debug, ops::Range};
 
 use crate::{ConnectionId, ResetToken, frame::NewConnectionId};
 
@@ -128,6 +128,7 @@ impl CidQueue {
     ///
     /// If there's no more CIDs in the ready set, this will return None.
     /// CIDs marked as reserved will be skipped when the active one advances.
+    #[allow(dead_code)]
     pub(crate) fn next_reserved(&mut self) -> Option<ConnectionId> {
         let (i, cid_data) = self.iter_from_reserved().nth(1)?;
 
@@ -136,6 +137,7 @@ impl CidQueue {
     }
 
     /// Returns the number of unused CIDs (neither active nor reserved).
+    #[allow(unused)]
     pub(crate) fn remaining(&self) -> usize {
         self.iter_from_reserved()
             .count()
@@ -203,6 +205,8 @@ pub(crate) enum InsertError {
 
 #[cfg(test)]
 mod tests {
+    use std::{dbg, println};
+
     use super::*;
 
     fn cid(sequence: u64, retire_prior_to: u64) -> NewConnectionId {

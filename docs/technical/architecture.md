@@ -499,6 +499,14 @@ pub enum TransferMsg {
     DeltaHeader { path, new_size: u64, mode: u32, mtime: u64 },
     DeltaOp(DeltaOperation),         // CopyBlock { index } | Literal(Vec<u8>)
     DeltaEnd,
+
+    // Chunked listings (features version >= 2)
+    FileListChunk { entries: Vec<FileEntry>, last: bool },
+    TransferPlanChunk { files_to_send, files_to_delete, dry_run, last: bool },
+
+    // Transfer options (features version >= 3): JSON TransferOptions,
+    // sent once by the client after negotiation. See transfer.md.
+    Options(String),
 }
 ```
 

@@ -104,6 +104,28 @@ pub fn assess(host: Option<&HealthSnapshot>, agent: Option<&HealthSnapshot>, now
                 ),
             });
         }
+        if h.pq_auth_mode.as_deref() == Some("hybrid_migrate") {
+            out.push(Problem {
+                component: "security",
+                detail: "pq_auth is set to hybrid_migrate (classical Ed25519-only peers allowed); flip to pq_required once fleet migration finishes (`hop config set pq_auth pq_required`)".to_string(),
+            });
+        }
+        if h.pq_kex_mode.as_deref() == Some("pq_prefer") {
+            out.push(Problem {
+                component: "security",
+                detail: "pq_kex is set to pq_prefer (classical X25519 KEX fallback allowed); flip to pq_required once fleet migration finishes (`hop config set pq_kex pq_required`)".to_string(),
+            });
+        }
+        if let Some(rv) = h.relay_min_protocol_version.as_deref()
+            && rv != "v3"
+        {
+            out.push(Problem {
+                component: "security",
+                detail: format!(
+                    "relay minimum protocol version is {rv} (vulnerable to GHSA-6c8f-xpqm-ff3v relay replay); enforce v3 once Kiruna relays are upgraded"
+                ),
+            });
+        }
     }
     if let Some(h) = host
         && h.netdoc_future_refused > 0
@@ -328,6 +350,19 @@ pub fn run(host_dir: &Path, user_dir: &Path, json: bool) -> Result<bool> {
                     _ => println!("  memory:   {mb:.0} MB"),
                 }
             }
+            let kex_policy = h.pq_kex_mode.as_deref().unwrap_or("pq_required");
+            let auth_policy = h.pq_auth_mode.as_deref().unwrap_or("pq_required");
+            let last_kex = h.last_negotiated_kex.as_deref().unwrap_or("X25519MLKEM768");
+            let last_auth = h.last_pq_auth_status.as_deref().unwrap_or(if h.warren_psk_enabled {
+                "ML-DSA-65 + PSK"
+            } else {
+                "ML-DSA-65"
+            });
+            let relay_v = h.relay_min_protocol_version.as_deref().unwrap_or("v3");
+            let fp = h.ml_dsa_fingerprint.as_deref().unwrap_or("none");
+            println!(
+                "  security: kex={last_kex} (policy={kex_policy}), auth={last_auth} (policy={auth_policy}), ml-dsa={fp}, relay_min={relay_v}"
+            );
         }
     }
     if let Some(a) = &agent {

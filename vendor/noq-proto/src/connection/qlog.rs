@@ -1,6 +1,6 @@
 //! Implements support for emitting qlog events.
 //!
-//! This uses the [`qlog`] crate to emit qlog events. The n0-qlog crate, and thus this
+//! This uses the [n0-qlog] crate to emit qlog events. The n0-qlog crate, and thus this
 //! implementation, is currently based on [draft-ietf-quic-qlog-main-schema-13] an
 //! [draft-ietf-quic-qlog-quic-events-12].
 //!
@@ -10,14 +10,22 @@
 // Function bodies in this module are regularly cfg'd out
 #![allow(unused_variables)]
 
-#[cfg(not(feature = "qlog"))]
-use std::marker::PhantomData;
 #[cfg(feature = "qlog")]
-use std::sync::{Arc, Mutex};
-use std::{
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec,
+};
+#[cfg(not(feature = "qlog"))]
+use core::marker::PhantomData;
+use core::{
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
+#[cfg(feature = "qlog")]
+use std::sync::Mutex;
 
 #[cfg(feature = "qlog")]
 use qlog::{
@@ -25,7 +33,7 @@ use qlog::{
     events::{
         ApplicationError, ConnectionClosedFrameError, Event, EventData, RawInfo, TupleEndpointInfo,
         quic::{
-            self, AckedRanges, AddressDiscoveryRole, ConnectionStarted, ErrorSpace, PacketHeader,
+            self, AckRange, AddressDiscoveryRole, ConnectionStarted, ErrorSpace, PacketHeader,
             PacketLost, PacketLostTrigger, PacketReceived, PacketSent, PacketType,
             ParametersRestored, ParametersSet, PreferredAddress, QlogTimerType, QuicFrame,
             StreamType, TimerEventType, TimerType, TimerUpdated, TransportInitiator, TupleAssigned,
@@ -93,6 +101,7 @@ impl QlogStream {
             start_time,
             trace,
             qlog::events::EventImportance::Extra,
+            qlog::streamer::EventTimePrecision::MicroSeconds,
             config.writer,
         );
 
@@ -120,7 +129,7 @@ impl QlogStream {
     }
 }
 
-/// A [`QlogStream`] that may be either dynamically disabled or compiled out entirely
+/// A qlog output stream that may be either dynamically disabled or compiled out entirely.
 #[derive(Clone, Default)]
 pub(crate) struct QlogSink {
     #[cfg(feature = "qlog")]
@@ -156,7 +165,7 @@ impl QlogSink {
                 return;
             };
             stream.emit_event(
-                EventData::ConnectionStarted(ConnectionStarted {
+                EventData::QuicConnectionStarted(ConnectionStarted {
                     local: tuple_endpoint_info(local_ip, None, Some(local_cid)),
                     remote: tuple_endpoint_info(
                         Some(remote.ip()),
@@ -168,7 +177,7 @@ impl QlogSink {
             );
 
             let params = transport_params.to_qlog(TransportInitiator::Local);
-            let event = EventData::ParametersSet(params);
+            let event = EventData::QuicParametersSet(Box::new(params));
             stream.emit_event(event, now);
         }
     }
@@ -184,12 +193,13 @@ impl QlogSink {
                 return;
             };
 
-            stream.emit_event(EventData::MetricsUpdated(metrics), now);
+            stream.emit_event(EventData::QuicMetricsUpdated(metrics), now);
         }
     }
 
     pub(super) fn emit_packet_lost(
         &self,
+        path_id: PathId,
         pn: u64,
         info: &SentPacket,
         loss_delay: Duration,
@@ -207,11 +217,12 @@ impl QlogSink {
                     packet_number: Some(pn),
                     packet_type: packet_type(space, false),
                     length: Some(info.size),
+                    path_id: Some(path_id.as_u32() as u64),
                     ..Default::default()
                 }),
                 frames: None,
                 trigger: Some(
-                    match info.time_sent.saturating_duration_since(now) >= loss_delay {
+                    match now.saturating_duration_since(info.time_sent) >= loss_delay {
                         true => PacketLostTrigger::TimeThreshold,
                         false => PacketLostTrigger::ReorderingThreshold,
                     },
@@ -219,7 +230,8 @@ impl QlogSink {
                 is_mtu_probe_packet: None,
             };
 
-            stream.emit_event(EventData::PacketLost(event), now);
+            let tuple_id = Some(fmt_tuple_id(path_id.as_u32() as u64));
+            stream.emit_event_with_tuple_id(EventData::QuicPacketLost(event), now, tuple_id);
         }
     }
 
@@ -230,7 +242,7 @@ impl QlogSink {
                 return;
             };
             let params = conn.peer_params.to_qlog_restored();
-            let event = EventData::ParametersRestored(params);
+            let event = EventData::QuicParametersRestored(params);
             stream.emit_event(event, now);
         }
     }
@@ -242,7 +254,7 @@ impl QlogSink {
                 return;
             };
             let params = conn.peer_params.to_qlog(TransportInitiator::Remote);
-            let event = EventData::ParametersSet(params);
+            let event = EventData::QuicParametersSet(Box::new(params));
             stream.emit_event(event, now);
         }
     }
@@ -266,7 +278,7 @@ impl QlogSink {
                 )),
             };
 
-            stream.emit_event(EventData::TupleAssigned(event), now);
+            stream.emit_event(EventData::QuicTupleAssigned(event), now);
         }
     }
 
@@ -277,7 +289,7 @@ impl QlogSink {
                 return;
             };
             let tuple_id = packet.inner.header.path_id.map(fmt_tuple_id);
-            stream.emit_event_with_tuple_id(EventData::PacketSent(packet.inner), now, tuple_id);
+            stream.emit_event_with_tuple_id(EventData::QuicPacketSent(packet.inner), now, tuple_id);
         }
     }
 
@@ -291,14 +303,14 @@ impl QlogSink {
             packet.emit_padding();
             let tuple_id = packet.inner.header.path_id.map(fmt_tuple_id);
             let event = packet.inner;
-            stream.emit_event_with_tuple_id(EventData::PacketReceived(event), now, tuple_id);
+            stream.emit_event_with_tuple_id(EventData::QuicPacketReceived(event), now, tuple_id);
         }
     }
 
     /// Emits a timer event.
     ///
-    /// This function is not public: Instead, create a [`QlogSinkWithTime`] via [`Self::with_time`] and use
-    /// its `emit_timer_` methods.
+    /// This function is not public: Instead, create a [`QlogSinkWithTime`] via [`Self::with_time`]
+    /// and use its `emit_timer_` methods.
     #[cfg(feature = "qlog")]
     fn emit_timer(&self, timer: Timer, op: TimerOp, now: Instant) {
         let Some(stream) = self.stream.as_ref() else {
@@ -312,17 +324,20 @@ impl QlogSink {
                 ConnTimer::KeyDiscard => Some(TimerType::custom("key_discard")),
                 ConnTimer::KeepAlive => Some(TimerType::custom("keep_alive")),
                 ConnTimer::PushNewCid => Some(TimerType::custom("push_new_cid")),
+                ConnTimer::NoAvailablePath => Some(TimerType::custom("no_available_path")),
+                ConnTimer::NatTraversalProbeRetry => {
+                    Some(TimerType::custom("nat_traversal_probe_retry"))
+                }
             },
             Timer::PerPath(_, path_timer) => match path_timer {
                 PathTimer::LossDetection => Some(QlogTimerType::LossTimeout.into()),
                 PathTimer::PathIdle => Some(TimerType::custom("path_idle")),
-                PathTimer::PathValidation => Some(QlogTimerType::PathValidation.into()),
+                PathTimer::PathValidationFailed => Some(QlogTimerType::PathValidation.into()),
                 PathTimer::PathChallengeLost => Some(TimerType::custom("path_challenge_lost")),
-                PathTimer::PathOpen => Some(TimerType::custom("path_open")),
                 PathTimer::PathKeepAlive => Some(TimerType::custom("path_keep_alive")),
                 PathTimer::Pacing => Some(TimerType::custom("pacing")),
                 PathTimer::MaxAckDelay => Some(QlogTimerType::Ack.into()),
-                PathTimer::DiscardPath => Some(TimerType::custom("discard_path")),
+                PathTimer::PathDrained => Some(TimerType::custom("discard_path")),
             },
         };
 
@@ -355,7 +370,7 @@ impl QlogSink {
             event_type,
             delta,
         };
-        stream.emit_event(EventData::TimerUpdated(event), now);
+        stream.emit_event(EventData::QuicTimerUpdated(event), now);
     }
 
     /// Returns a [`QlogSinkWithTime`] that passes along a `now` timestamp.
@@ -442,18 +457,19 @@ impl QlogSentPacket {
     pub(crate) fn frame_padding(&mut self, count: usize) {
         #[cfg(feature = "qlog")]
         self.frame_raw(QuicFrame::Padding {
-            raw: Some(RawInfo {
+            raw: Some(Box::new(RawInfo {
                 length: Some(count as u64),
                 payload_length: Some(count as u64),
                 data: None,
-            }),
+            })),
         });
     }
 
     /// Adds a frame by pushing a [`QuicFrame`].
     ///
-    /// This function is only available if the `qlog` feature is enabled, because constructing a [`QuicFrame`] may involve
-    /// calculations which shouldn't be performed if the `qlog` feature is disabled.
+    /// This function is only available if the `qlog` feature is enabled, because constructing a
+    /// [`QuicFrame`] may involve calculations which shouldn't be performed if the `qlog`
+    /// feature is disabled.
     #[cfg(feature = "qlog")]
     fn frame_raw(&mut self, frame: QuicFrame) {
         self.inner.frames.get_or_insert_default().push(frame);
@@ -519,7 +535,7 @@ impl QlogRecvPacket {
     pub(crate) fn frame(&mut self, frame: &Frame) {
         #[cfg(feature = "qlog")]
         {
-            if matches!(frame, crate::Frame::Padding) {
+            if matches!(frame, Frame::Padding) {
                 self.padding += 1;
             } else {
                 self.emit_padding();
@@ -538,11 +554,11 @@ impl QlogRecvPacket {
                 .frames
                 .get_or_insert_default()
                 .push(QuicFrame::Padding {
-                    raw: Some(RawInfo {
+                    raw: Some(Box::new(RawInfo {
                         length: Some(self.padding as u64),
                         payload_length: Some(self.padding as u64),
                         data: None,
-                    }),
+                    })),
                 });
             self.padding = 0;
         }
@@ -560,12 +576,12 @@ impl<'a> ToQlog for frame::AckEncoder<'a> {
     fn to_qlog(&self) -> QuicFrame {
         QuicFrame::Ack {
             ack_delay: Some(self.delay as f32),
-            acked_ranges: Some(AckedRanges::Double(
+            acked_ranges: Some(
                 self.ranges
                     .iter()
-                    .map(|range| (range.start, range.end))
+                    .map(|range| AckRange::new(range.start, range.end))
                     .collect(),
-            )),
+            ),
             ect1: self.ecn.map(|e| e.ect1),
             ect0: self.ecn.map(|e| e.ect0),
             ce: self.ecn.map(|e| e.ce),
@@ -622,7 +638,7 @@ impl ToQlog for frame::Close {
                     ConnectionClosedFrameError::TransportError(transport_error)
                 });
                 QuicFrame::ConnectionClose {
-                    error_space: Some(ErrorSpace::TransportError),
+                    error_space: Some(ErrorSpace::Transport),
                     error,
                     error_code,
                     reason: String::from_utf8(f.reason.to_vec()).ok(),
@@ -631,7 +647,7 @@ impl ToQlog for frame::Close {
                 }
             }
             Self::Application(f) => QuicFrame::ConnectionClose {
-                error_space: Some(ErrorSpace::ApplicationError),
+                error_space: Some(ErrorSpace::Application),
                 error: None,
                 error_code: Some(f.error_code.into_inner()),
                 reason: String::from_utf8(f.reason.to_vec()).ok(),
@@ -647,10 +663,10 @@ impl ToQlog for frame::Crypto {
     fn to_qlog(&self) -> QuicFrame {
         QuicFrame::Crypto {
             offset: self.offset,
-            raw: Some(RawInfo {
+            raw: Some(Box::new(RawInfo {
                 length: Some(self.data.len() as u64),
                 ..Default::default()
-            }),
+            })),
         }
     }
 }
@@ -659,10 +675,10 @@ impl ToQlog for frame::Crypto {
 impl ToQlog for frame::Datagram {
     fn to_qlog(&self) -> QuicFrame {
         QuicFrame::Datagram {
-            raw: Some(RawInfo {
+            raw: Some(Box::new(RawInfo {
                 length: Some(self.data.len() as u64),
                 ..Default::default()
-            }),
+            })),
         }
     }
 }
@@ -724,6 +740,17 @@ impl ToQlog for frame::MaxStreams {
 }
 
 #[cfg(feature = "qlog")]
+impl ToQlog for StreamsBlocked {
+    fn to_qlog(&self) -> QuicFrame {
+        QuicFrame::StreamsBlocked {
+            stream_type: self.dir.into(),
+            limit: self.limit,
+            raw: None,
+        }
+    }
+}
+
+#[cfg(feature = "qlog")]
 impl ToQlog for frame::NewConnectionId {
     fn to_qlog(&self) -> QuicFrame {
         match self.path_id {
@@ -755,7 +782,7 @@ impl ToQlog for frame::NewToken {
             token: qlog::Token {
                 ty: Some(TokenType::Retry),
                 raw: Some(RawInfo {
-                    data: HexSlice::maybe_string(Some(&self.token)),
+                    data: HexSlice::maybe_string(Some(&self.token)).map(Box::new),
                     length: Some(self.token.len() as u64),
                     payload_length: None,
                 }),
@@ -802,12 +829,12 @@ impl ToQlog for frame::PathAckEncoder<'_> {
         QuicFrame::PathAck {
             path_id: self.path_id.as_u32() as u64,
             ack_delay: Some(self.delay as f32),
-            acked_ranges: Some(AckedRanges::Double(
+            acked_ranges: Some(
                 self.ranges
                     .iter()
-                    .map(|range| (range.start, range.end))
+                    .map(|range| AckRange::new(range.start, range.end))
                     .collect(),
-            )),
+            ),
             ect1: self.ecn.map(|e| e.ect1),
             ect0: self.ecn.map(|e| e.ect0),
             ce: self.ecn.map(|e| e.ce),
@@ -964,10 +991,10 @@ impl ToQlog for frame::StreamMetaEncoder {
             stream_id: meta.id.into(),
             offset: Some(meta.offsets.start),
             fin: Some(meta.fin),
-            raw: Some(RawInfo {
+            raw: Some(Box::new(RawInfo {
                 length: Some(meta.offsets.end - meta.offsets.start),
                 ..Default::default()
-            }),
+            })),
         }
     }
 }
@@ -978,18 +1005,20 @@ impl Frame {
     pub(crate) fn to_qlog(&self) -> QuicFrame {
         match self {
             Self::Padding => QuicFrame::Padding {
-                raw: Some(RawInfo {
+                raw: Some(Box::new(RawInfo {
                     length: None,
                     payload_length: Some(1),
                     data: None,
-                }),
+                })),
             },
             Self::Ping => frame::Ping.to_qlog(),
             Self::Ack(f) => QuicFrame::Ack {
                 ack_delay: Some(f.delay as f32),
-                acked_ranges: Some(AckedRanges::Double(
-                    f.iter().map(|range| (range.start, range.end)).collect(),
-                )),
+                acked_ranges: Some(
+                    f.iter()
+                        .map(|range| AckRange::new(range.start, range.end))
+                        .collect(),
+                ),
                 ect1: f.ecn.as_ref().map(|e| e.ect1),
                 ect0: f.ecn.as_ref().map(|e| e.ect0),
                 ce: f.ecn.as_ref().map(|e| e.ce),
@@ -1003,10 +1032,10 @@ impl Frame {
                 stream_id: s.id.into(),
                 offset: Some(s.offset),
                 fin: Some(s.fin),
-                raw: Some(RawInfo {
+                raw: Some(Box::new(RawInfo {
                     length: Some(s.data.len() as u64),
                     ..Default::default()
-                }),
+                })),
             },
             Self::MaxData(v) => v.to_qlog(),
             Self::MaxStreamData(f) => f.to_qlog(),
@@ -1041,12 +1070,12 @@ impl Frame {
                 ect0: ack.ecn.as_ref().map(|e| e.ect0),
                 ce: ack.ecn.as_ref().map(|e| e.ce),
                 raw: None,
-                acked_ranges: Some(AckedRanges::Double(
+                acked_ranges: Some(
                     ack.ranges
                         .iter()
-                        .map(|range| (range.start, range.end))
+                        .map(|range| AckRange::new(range.start, range.end))
                         .collect(),
-                )),
+                ),
             },
             Self::PathAbandon(frame) => frame.to_qlog(),
             Self::PathStatusAvailable(frame) => frame.to_qlog(),
@@ -1270,11 +1299,11 @@ impl From<&crate::transport_parameters::PreferredAddress> for PreferredAddress {
 #[cfg(feature = "qlog")]
 impl crate::address_discovery::Role {
     fn to_qlog(self) -> Option<AddressDiscoveryRole> {
-        match self {
-            Self::SendOnly => Some(AddressDiscoveryRole::SendOnly),
-            Self::ReceiveOnly => Some(AddressDiscoveryRole::ReceiveOnly),
-            Self::Both => Some(AddressDiscoveryRole::Both),
-            Self::Disabled => None,
+        match (self.send, self.receive) {
+            (false, false) => None,
+            (true, false) => Some(AddressDiscoveryRole::SendOnly),
+            (false, true) => Some(AddressDiscoveryRole::ReceiveOnly),
+            (true, true) => Some(AddressDiscoveryRole::Both),
         }
     }
 }

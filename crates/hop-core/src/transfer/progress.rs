@@ -35,6 +35,10 @@ pub struct TransferSummary {
     pub bytes_saved: u64,
     pub errors: Vec<String>,
     pub elapsed: Duration,
+    /// Source files deleted by `--remove-source-files` (this side only).
+    pub files_removed: u64,
+    /// Deletions skipped because of `--max-delete` (when this side planned).
+    pub deletes_withheld: u64,
 }
 
 impl fmt::Display for TransferSummary {
@@ -173,4 +177,49 @@ impl ProgressReporter for SilentProgress {
     fn file_deleted(&self, _path: &str) {}
     fn dir_created(&self, _path: &str) {}
     fn file_error(&self, _path: &str, _error: &str) {}
+}
+
+/// Wraps a reporter and records every path the peer confirmed, so
+/// `--remove-source-files` deletes only what the receiver acknowledged.
+pub struct AckTracker<'a> {
+    inner: &'a dyn ProgressReporter,
+    confirmed: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl<'a> AckTracker<'a> {
+    pub fn new(inner: &'a dyn ProgressReporter) -> Self {
+        Self { inner, confirmed: Default::default() }
+    }
+
+    pub fn confirmed(&self) -> std::collections::HashSet<String> {
+        self.confirmed.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl ProgressReporter for AckTracker<'_> {
+    fn file_started(&self, path: &str, size: u64) {
+        self.inner.file_started(path, size)
+    }
+    fn file_progress(&self, path: &str, bytes_transferred: u64, total: u64) {
+        self.inner.file_progress(path, bytes_transferred, total)
+    }
+    fn file_done(&self, path: &str) {
+        self.inner.file_done(path)
+    }
+    fn file_skipped(&self, path: &str) {
+        self.inner.file_skipped(path)
+    }
+    fn file_deleted(&self, path: &str) {
+        self.inner.file_deleted(path)
+    }
+    fn dir_created(&self, path: &str) {
+        self.inner.dir_created(path)
+    }
+    fn file_error(&self, path: &str, error: &str) {
+        self.inner.file_error(path, error)
+    }
+    fn file_confirmed(&self, path: &str) {
+        self.confirmed.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_string());
+        self.inner.file_confirmed(path)
+    }
 }

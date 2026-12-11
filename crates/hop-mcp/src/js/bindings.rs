@@ -694,6 +694,24 @@ fn run_local_script_sync(
         });
     }
 
+    // Enforce sandbox policy on hop.script():
+    // - If a command allowlist is configured, arbitrary stdin shell scripts
+    //   cannot be safely validated against it -> refuse fail-closed.
+    // - For path / read_only / no_network restrictions, enforce the OS sandbox
+    //   (sandbox-exec on macOS, Landlock/seccomp on Linux) identically to
+    //   `run_local_exec_sync`.
+    if let Some(policy) = sandbox
+        && policy.is_restricted()
+        && !policy.allowed_commands.is_empty()
+    {
+        return Ok(ExecResult {
+            stdout: String::new(),
+            stderr: "hop.script() denied: arbitrary stdin scripts are not permitted when a sandbox command allowlist is active".to_string(),
+            exit_code: -1,
+        });
+    }
+    let restricted = sandbox.is_some_and(|p| p.is_restricted());
+
     let user_shell = username
         .map(hop_core::unix_user::user_login_shell)
         .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()));
@@ -708,8 +726,50 @@ fn run_local_script_sync(
     };
 
     // Spawn shell reading from stdin — no -c, no command string on argv
-    let child = match username {
-        Some(user) => {
+    let child = match (restricted, username) {
+        (true, Some(user)) => {
+            let policy = sandbox.unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                let profile = hop_core::sandbox::macos::generate_sbpl_profile(policy);
+                std::process::Command::new("login")
+                    .args(["-fpq", user, "/usr/bin/sandbox-exec", "-p"])
+                    .arg(&profile)
+                    .args([&user_shell, "-l"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let policy_clone = policy.clone();
+                let mut cmd = std::process::Command::new("su");
+                cmd.args(["-", user, "-s", &user_shell])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+                    cmd.pre_exec(move || {
+                        hop_core::sandbox::linux::apply_sandbox(&policy_clone)
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+                    });
+                }
+                cmd.spawn()
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                let _ = (user, policy);
+                std::process::Command::new(&user_shell)
+                    .arg("-l")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+            }
+        }
+        (false, Some(user)) => {
             #[cfg(target_os = "macos")]
             {
                 std::process::Command::new("login")
@@ -738,7 +798,47 @@ fn run_local_script_sync(
                     .spawn()
             }
         }
-        None => {
+        (true, None) => {
+            let policy = sandbox.unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                let profile = hop_core::sandbox::macos::generate_sbpl_profile(policy);
+                std::process::Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &profile, &user_shell, "-l"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let policy_clone = policy.clone();
+                let mut cmd = std::process::Command::new(&user_shell);
+                cmd.arg("-l")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+                    cmd.pre_exec(move || {
+                        hop_core::sandbox::linux::apply_sandbox(&policy_clone)
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+                    });
+                }
+                cmd.spawn()
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                let _ = policy;
+                std::process::Command::new(&user_shell)
+                    .arg("-l")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+            }
+        }
+        (false, None) => {
             std::process::Command::new(&user_shell)
                 .arg("-l")
                 .stdin(std::process::Stdio::piped())
@@ -747,8 +847,6 @@ fn run_local_script_sync(
                 .spawn()
         }
     };
-
-    let _ = sandbox; // sandbox enforcement happens at OS level via login/su
 
     match child {
         Ok(mut child) => {
@@ -1014,13 +1112,9 @@ fn install_claude_binding(
             // Spawn claude directly — no shell, no quoting. Retries transient failures.
             claude_invoke_with_retry(&claude_bin, &token, &prompt, max_turns, username.as_deref())
                 .map_err(|e| {
-                    let token_hint = if token.len() >= 8 {
-                        format!("{}...{}", &token[..4], &token[token.len()-4..])
-                    } else {
-                        "****".to_string()
-                    };
+                    let scrubbed = hop_core::pq::scrub_secrets(&format!("{e}"));
                     js_err(format!(
-                        "hop.claude: {e} [binary={}, token={token_hint}]",
+                        "hop.claude: {scrubbed} [binary={}, token=[REDACTED]]",
                         claude_bin.display(),
                     ))
                 })

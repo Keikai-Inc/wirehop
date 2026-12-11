@@ -55,7 +55,7 @@ these suites and fails if any fails:
 
 | Suite | Covers |
 |---|---|
-| `run.sh` | the connection/auth/exec/transfer/fleet surface (55 tests) |
+| `run.sh` | the connection/auth/exec/transfer/fleet surface (60 tests) |
 | `vpn-e2e.sh` | the only suite with a real TUN: routing, reboot, read-ticket members, VPN self-repair |
 | `vpn-three-node.sh` | founder + two members joining at once through node-tier invites under a network-only role: every pair reaches, p50/max time to reach, nobody lost after a reconcile |
 | `session-resilience.sh` | interactive-session recovery SLA through the daemon mux (net flap, zombie path, host and worker restart, degraded path, relay-pinned, paste across a restart) |

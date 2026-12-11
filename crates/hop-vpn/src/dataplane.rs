@@ -156,6 +156,14 @@ impl SiitState {
 /// Shared, settable gateway SIIT state.
 pub type SiitSlot = Arc<RwLock<SiitState>>;
 
+/// Post-quantum peer authentication configuration for the VPN data plane.
+#[derive(Clone, Debug)]
+pub struct PqDataplaneConfig {
+    pub mode: hop_net::pq::PqAuthMode,
+    pub keypair: hop_net::pq::MlDsaKeypair,
+    pub psk: Option<hop_net::pq::WarrenPsk>,
+}
+
 /// The data plane for one endpoint. Cheap to clone (shared state).
 #[derive(Clone)]
 pub struct DataPlane {
@@ -185,6 +193,10 @@ struct Inner {
     routes_changed: tokio::sync::Notify,
     /// Test-only fault: when it returns true the data plane is dead.
     wedged: OnceLock<fn() -> bool>,
+    /// Post-quantum mutual peer authentication config (ML-DSA-65 + optional Warren PSK).
+    pq_auth: RwLock<Option<PqDataplaneConfig>>,
+    /// Negotiated PQ session metadata per active peer.
+    pq_sessions: RwLock<HashMap<EndpointId, hop_net::pq::PqSessionInfo>>,
 }
 
 impl std::fmt::Debug for DataPlane {
@@ -274,8 +286,21 @@ impl DataPlane {
                 siit: Arc::new(RwLock::new(SiitState::default())),
                 routes_changed: tokio::sync::Notify::new(),
                 wedged: OnceLock::new(),
+                pq_auth: RwLock::new(None),
+                pq_sessions: RwLock::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Enable mutual TLS-exporter-bound `ML-DSA-65` (+ optional Warren PSK) peer
+    /// authentication on every inbound and outbound `hop/vpn/1` connection.
+    pub fn set_pq_auth(&self, config: PqDataplaneConfig) {
+        *wr(&self.inner.pq_auth) = Some(config);
+    }
+
+    /// Negotiated PQ KEX and peer-auth info for `peer`, if known.
+    pub fn pq_session_info(&self, peer: &EndpointId) -> Option<hop_net::pq::PqSessionInfo> {
+        rd(&self.inner.pq_sessions).get(peer).cloned()
     }
 
     /// The protocol handler to mount on the endpoint's router under the ALPN.
@@ -451,7 +476,7 @@ impl DataPlane {
         NET_STATS.in_dg.fetch_add(1, Relaxed);
         NET_STATS.in_bytes.fetch_add(dg.len() as u64, Relaxed);
         if (dg.first().copied().unwrap_or(0) >> 4) == 6 {
-            return self.ingress_v6(dg);
+            return self.ingress_v6(remote, dg);
         }
         let roster = &self.inner.roster;
         // Looked up per datagram, so a roster refresh mid-connection (the peer
@@ -498,10 +523,18 @@ impl DataPlane {
         Ingress::Deliver
     }
 
-    fn ingress_v6(&self, dg: &[u8]) -> Ingress {
+    fn ingress_v6(&self, remote: &EndpointId, dg: &[u8]) -> Ingress {
         if dg.len() < 40 {
             return Ingress::Drop(DropReason::Malformed);
         }
+        // Authenticate the sending peer against the roster BEFORE inspecting or
+        // translating any IPv6 / 4via6 payload (prevents unauthenticated LAN or
+        // TUN injection).
+        let Some(expected_vip) = self.inner.roster.peer_addr(remote) else {
+            NET_STATS.in_drop_unknown_peer.fetch_add(1, Relaxed);
+            self.inner.roster.request_refresh();
+            return Ingress::Drop(DropReason::UnknownPeer);
+        };
         let (Ok(dst), Ok(src)) = (
             <[u8; 16]>::try_from(&dg[24..40]),
             <[u8; 16]>::try_from(&dg[8..24]),
@@ -519,6 +552,13 @@ impl DataPlane {
             }
             let o = src_v6.octets();
             let client_vip = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+            // Anti-spoof: the embedded 4via6 client vIP MUST match `remote`'s
+            // roster-assigned vIP so a peer cannot impersonate another member to
+            // bypass gateway ACLs.
+            if client_vip != expected_vip {
+                NET_STATS.in_drop_spoof.fetch_add(1, Relaxed);
+                return Ingress::Drop(DropReason::Spoof);
+            }
             if !gateway_forwards(&rd(&self.inner.gateway), client_vip, real_v4) {
                 NET_STATS.in_drop_via6.fetch_add(1, Relaxed);
                 tracing::debug!("via6 ingress: DROP — {client_vip} not authorized for {real_v4}");
@@ -724,6 +764,58 @@ impl DataPlane {
                         };
                         match dialed {
                             Ok(c) => {
+                                // Mutual ML-DSA-65 (+ optional Warren PSK) TLS-exporter
+                                // authentication before sending any VPN datagrams.
+                                let pq_cfg = rd(&self.inner.pq_auth).clone();
+                                if let Some(cfg) = pq_cfg {
+                                    let expected_pk = self.inner.roster.peer_ml_dsa_pub(&pubkey);
+                                    let local_id = endpoint.id();
+                                    let pq_res = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        hop_net::pq::vpn_pq_handshake_client(
+                                            &c,
+                                            &local_id,
+                                            &cfg.keypair,
+                                            expected_pk.as_ref(),
+                                            cfg.psk.as_ref(),
+                                        ),
+                                    )
+                                    .await;
+                                    match pq_res {
+                                        Ok(Ok((_pk, info))) => {
+                                            wr(&self.inner.pq_sessions).insert(pubkey, info);
+                                        }
+                                        Ok(Err(e)) if cfg.mode == hop_net::pq::PqAuthMode::HybridMigrate && expected_pk.is_none() => {
+                                            tracing::warn!(
+                                                "vpn: peer {} failed PQ auth ({e:#}); allowing classical fallback under hybrid_migrate",
+                                                pubkey.fmt_short()
+                                            );
+                                            wr(&self.inner.pq_sessions).insert(pubkey, hop_net::pq::PqSessionInfo::from_connection(&c));
+                                        }
+                                        Err(_) if cfg.mode == hop_net::pq::PqAuthMode::HybridMigrate && expected_pk.is_none() => {
+                                            tracing::warn!(
+                                                "vpn: peer {} timed out on PQ auth; allowing classical fallback under hybrid_migrate",
+                                                pubkey.fmt_short()
+                                            );
+                                            wr(&self.inner.pq_sessions).insert(pubkey, hop_net::pq::PqSessionInfo::from_connection(&c));
+                                        }
+                                        other => {
+                                            let reason = match other {
+                                                Ok(Err(e)) => format!("{e:#}"),
+                                                Err(_) => "PQ handshake timed out".to_string(),
+                                                _ => unreachable!(),
+                                            };
+                                            tracing::warn!(
+                                                "vpn: REJECTING outbound peer {} — PQ auth failed: {reason}",
+                                                pubkey.fmt_short()
+                                            );
+                                            c.close(1u32.into(), b"pq auth failed");
+                                            NET_STATS.eg_drop_noroute.fetch_add(1, Relaxed);
+                                            hooks.dial_failed(&pubkey, &format!("PQ auth failed: {reason}"));
+                                            continue;
+                                        }
+                                    }
+                                }
                                 // Replies come back on the connection we dialed.
                                 let me = self.clone();
                                 let c2 = c.clone();
@@ -955,6 +1047,58 @@ impl iroh::protocol::ProtocolHandler for VpnInbound {
         let remote = conn.remote_id();
         let my_id = conn.stable_id();
         let inner = &self.dp.inner;
+
+        // Enforce mutual ML-DSA-65 (+ optional Warren PSK) TLS-exporter-bound
+        // authentication BEFORE inserting into `inner.conns` or pumping datagrams.
+        let pq_cfg = rd(&inner.pq_auth).clone();
+        if let Some(cfg) = pq_cfg {
+            let expected_pk = inner.roster.peer_ml_dsa_pub(&remote);
+            let local_id = inner.endpoint.id();
+            let pq_res = tokio::time::timeout(
+                Duration::from_secs(5),
+                hop_net::pq::vpn_pq_handshake_server(
+                    &conn,
+                    &local_id,
+                    &cfg.keypair,
+                    expected_pk.as_ref(),
+                    cfg.psk.as_ref(),
+                ),
+            )
+            .await;
+            match pq_res {
+                Ok(Ok((_pk, info))) => {
+                    wr(&inner.pq_sessions).insert(remote, info);
+                }
+                Ok(Err(e)) if cfg.mode == hop_net::pq::PqAuthMode::HybridMigrate && expected_pk.is_none() => {
+                    tracing::warn!(
+                        "vpn: inbound peer {} failed PQ auth ({e:#}); allowing classical fallback under hybrid_migrate",
+                        remote.fmt_short()
+                    );
+                    wr(&inner.pq_sessions).insert(remote, hop_net::pq::PqSessionInfo::from_connection(&conn));
+                }
+                Err(_) if cfg.mode == hop_net::pq::PqAuthMode::HybridMigrate && expected_pk.is_none() => {
+                    tracing::warn!(
+                        "vpn: inbound peer {} sent no PQ auth within 5s; allowing classical fallback under hybrid_migrate",
+                        remote.fmt_short()
+                    );
+                    wr(&inner.pq_sessions).insert(remote, hop_net::pq::PqSessionInfo::from_connection(&conn));
+                }
+                other => {
+                    let reason = match other {
+                        Ok(Err(e)) => format!("{e:#}"),
+                        Err(_) => "PQ handshake timed out (classical-only peer)".to_string(),
+                        _ => unreachable!(),
+                    };
+                    tracing::warn!(
+                        "vpn: REJECTING inbound peer {} — PQ auth failed: {reason}",
+                        remote.fmt_short()
+                    );
+                    conn.close(1u32.into(), b"pq auth required");
+                    return Ok(());
+                }
+            }
+        }
+
         // Newest wins: a peer that just restarted redials us, and replies must
         // ride this connection, not a dead cached dial.
         wr(&inner.conns).insert(remote, conn.clone());

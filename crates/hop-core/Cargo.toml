@@ -13,9 +13,8 @@ hop-transfer.workspace = true
 hop-doc.workspace = true
 iroh.workspace = true
 # Relay SERVER (the `server` feature) for `hop host --relay` — a member-only BYO
-# relay. iroh already pulls iroh-relay's CLIENT; this adds the server. Redirected
-# to the fork by [patch.crates-io] in the workspace root.
-iroh-relay = { version = "0.97", default-features = false, features = ["server"] }
+# relay running stock iroh-relay 1.7.0 (Protocol v3 + all 7 late-2026 fixes).
+iroh-relay = { version = "1.7", default-features = false, features = ["server", "tls-aws-lc-rs"] }
 iroh-docs.workspace = true
 iroh-gossip.workspace = true
 iroh-blobs.workspace = true
@@ -31,6 +30,8 @@ crossterm.workspace = true
 rand.workspace = true
 argon2.workspace = true
 chacha20poly1305.workspace = true
+fips204.workspace = true
+zeroize.workspace = true
 sha2.workspace = true
 base64.workspace = true
 hex.workspace = true
@@ -46,10 +47,8 @@ zstd = { workspace = true }
 xxhash-rust = { workspace = true }
 redb = { workspace = true }
 cron = { workspace = true }
-# Force reqwest to use pure-Rust hickory-resolver instead of libc getaddrinfo.
-# musl's DNS resolver is minimal and fails on TXT lookups / certain AAAA+A combos.
-# Feature unification merges this with iroh's reqwest 0.12 dependency.
-reqwest = { version = "0.12", default-features = false, features = ["hickory-dns", "rustls-tls"] }
+# Lockstep with iroh 1.7's reqwest 0.13 + rustls aws-lc-rs (no hickory 0.25).
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 bytes = "1.11.1"
 # default-features off drops the `ipaddr` extension (hop's reach policies use no
 # IP attributes); keep `decimal` + `datetime` as a hedge for future tag policies.
@@ -64,3 +63,4 @@ tun = { version = "0.8.10", features = ["async"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }

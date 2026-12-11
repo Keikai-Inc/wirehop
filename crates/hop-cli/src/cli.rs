@@ -178,22 +178,82 @@ pub enum Command {
         action: Option<PeersAction>,
     },
 
-    /// Copy files to/from a remote host
+    /// Copy files to/from a remote host (scp-style; rsync filters work too)
+    ///
+    /// A remote source may end in a quoted glob (`'host:/var/log/*.log'`),
+    /// both sides may be remote (relayed through this machine, like
+    /// `scp -3`), and a single file may be copied to a new name.
     Cp {
         /// Copy directories recursively
         #[arg(short, long)]
         recursive: bool,
+
+        /// scp -l: limit bandwidth, in Kbit/s
+        #[arg(short = 'l', value_name = "KBITS")]
+        limit: Option<u64>,
+
+        #[command(flatten)]
+        transfer: TransferArgs,
+
+        // scp compat no-ops (hidden from --help): -p (times and modes are
+        // always kept), -C (always compressed), -3 (remote-to-remote is
+        // always relayed through this machine).
+        #[arg(short = 'p', hide = true)]
+        preserve: bool,
+        #[arg(short = 'C', hide = true)]
+        compress: bool,
+        #[arg(short = '3', hide = true)]
+        relay: bool,
 
         /// Source and destination paths (use host:path for remote)
         #[arg(required = true, num_args = 2..)]
         paths: Vec<String>,
     },
 
-    /// Sync directories with a remote host
+    /// Sync directories with a remote host (rsync-style, with delta transfer)
+    ///
+    /// Several sources may precede the destination, either side (or both) may
+    /// be remote, and the rsync filter, selection and backup options apply.
     Sync {
         /// Delete extraneous files from destination
         #[arg(long)]
         delete: bool,
+
+        /// Also delete excluded files from the destination
+        #[arg(long, help_heading = "Filtering")]
+        delete_excluded: bool,
+
+        /// Delete at most NUM files and directories
+        #[arg(long, value_name = "NUM")]
+        max_delete: Option<u64>,
+
+        /// Skip files that are newer on the receiver
+        #[arg(short = 'u', long, help_heading = "Selection")]
+        update: bool,
+
+        /// Only update files that already exist on the receiver
+        #[arg(long, help_heading = "Selection")]
+        existing: bool,
+
+        /// Skip files that already exist on the receiver
+        #[arg(long, help_heading = "Selection")]
+        ignore_existing: bool,
+
+        /// Treat files of equal size as unchanged
+        #[arg(long, help_heading = "Selection")]
+        size_only: bool,
+
+        /// Transfer every file, even unchanged ones
+        #[arg(short = 'I', long, help_heading = "Selection")]
+        ignore_times: bool,
+
+        /// Always send whole files (no delta algorithm)
+        #[arg(short = 'W', long)]
+        whole_file: bool,
+
+        /// rsync -C: exclude the CVS/VCS file set (same as --cvs-exclude)
+        #[arg(short = 'C', hide = true)]
+        cvs_short: bool,
 
         /// Show what would be transferred without doing it
         #[arg(short = 'n', long)]
@@ -222,12 +282,39 @@ pub enum Command {
         progress: bool,
         #[arg(short = 'H', long = "human-readable", hide = true)]
         human_readable: bool,
+        /// -c: compare by checksum. hop always hashes file contents, so this
+        /// is already the behaviour.
+        #[arg(short = 'c', long, hide = true)]
+        checksum: bool,
+        /// --delete-before/-during/-after/-delay: deletion timing. hop deletes
+        /// after sending; each implies --delete, as in rsync.
+        #[arg(long = "delete-before", alias = "delete-during", hide = true)]
+        delete_before: bool,
+        #[arg(long = "delete-after", alias = "delete-delay", hide = true)]
+        delete_after: bool,
+        /// -r -l -p -t -o -g -D (the parts of -a): accepted for scripts.
+        /// Owner/group/devices are not transferred (see docs).
+        #[arg(short = 'r', long = "recursive", hide = true)]
+        recursive: bool,
+        #[arg(short = 'l', long = "links", hide = true)]
+        links: bool,
+        #[arg(short = 'p', long = "perms", hide = true)]
+        perms: bool,
+        #[arg(short = 't', long = "times", hide = true)]
+        times: bool,
+        #[arg(short = 'o', long = "owner", hide = true)]
+        owner: bool,
+        #[arg(short = 'g', long = "group", hide = true)]
+        group: bool,
+        #[arg(short = 'D', hide = true)]
+        devices: bool,
 
-        /// Source path (use host:path for remote)
-        source: String,
+        #[command(flatten)]
+        transfer: TransferArgs,
 
-        /// Destination path (use host:path for remote)
-        dest: String,
+        /// Sources, then the destination (use host:path for remote)
+        #[arg(required = true, num_args = 2.., value_name = "PATHS")]
+        paths: Vec<String>,
     },
 
     /// Execute a command on a remote host
@@ -507,6 +594,28 @@ pub enum Command {
         /// Negotiated transfer features version (gates chunked listings)
         #[arg(long, default_value = "1")]
         features_version: u32,
+        /// Sync-send: plan only, transfer nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Reproducibly onboard a remote macOS/Linux machine from a TOML profile
+    /// strictly over PQ-authenticated `hop exec` / `hop cp` (alias for `hop fleet onboard`).
+    Onboard {
+        /// Target host alias, node id, or invite token
+        host: String,
+        /// Path to declarative onboarding profile (.toml)
+        #[arg(long, short = 'p')]
+        profile: PathBuf,
+        /// Show planned steps without contacting the remote host
+        #[arg(long)]
+        dry_run: bool,
+        /// Run idempotency checks only without mutating the remote host
+        #[arg(long)]
+        check_only: bool,
+        /// Allow onboarding when PQ policy is weakened for rolling fleet migration
+        #[arg(long)]
+        allow_classical_migrate: bool,
     },
 
     /// Catch-all: treat unknown subcommands as connect targets (e.g. "hop myhost")
@@ -1045,6 +1154,24 @@ pub enum FleetAction {
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
     },
+    /// Reproducibly onboard a remote macOS/Linux machine from a TOML profile
+    /// strictly over PQ-authenticated `hop exec` / `hop cp`.
+    Onboard {
+        /// Target host alias, node id, or invite token
+        host: String,
+        /// Path to declarative onboarding profile (.toml)
+        #[arg(long, short = 'p')]
+        profile: PathBuf,
+        /// Show planned steps without contacting the remote host
+        #[arg(long)]
+        dry_run: bool,
+        /// Run idempotency checks only without mutating the remote host
+        #[arg(long)]
+        check_only: bool,
+        /// Allow onboarding when PQ policy is weakened for rolling fleet migration
+        #[arg(long)]
+        allow_classical_migrate: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1292,4 +1419,82 @@ pub enum InviteAction {
         /// Invite id from `hop invite list`
         id: String,
     },
+}
+
+/// Options shared by `hop cp` and `hop sync`, named after their rsync
+/// equivalents. `--include`, `--exclude`, `--filter` and the `*-from` forms
+/// are applied in command-line order; the first matching rule wins.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct TransferArgs {
+    /// Skip files matching PATTERN (rsync syntax; repeatable)
+    #[arg(long, value_name = "PATTERN", help_heading = "Filtering")]
+    pub exclude: Vec<String>,
+
+    /// Don't skip files matching PATTERN (repeatable; order matters)
+    #[arg(long, value_name = "PATTERN", help_heading = "Filtering")]
+    pub include: Vec<String>,
+
+    /// Read exclude patterns from FILE ("-" = stdin)
+    #[arg(long, value_name = "FILE", help_heading = "Filtering")]
+    pub exclude_from: Vec<String>,
+
+    /// Read include patterns from FILE ("-" = stdin)
+    #[arg(long, value_name = "FILE", help_heading = "Filtering")]
+    pub include_from: Vec<String>,
+
+    /// Add a filter RULE, e.g. "- *.o", "+ src/", "P keep/", ":- .gitignore"
+    #[arg(short = 'f', long, value_name = "RULE", help_heading = "Filtering")]
+    pub filter: Vec<String>,
+
+    /// Per-directory .rsync-filter files (-F); twice also excludes them (-FF)
+    #[arg(short = 'F', action = clap::ArgAction::Count, help_heading = "Filtering")]
+    pub rsync_filter: u8,
+
+    /// Exclude version-control and build droppings the way CVS would
+    #[arg(long, help_heading = "Filtering")]
+    pub cvs_exclude: bool,
+
+    /// Transfer only the paths listed in FILE ("-" = stdin)
+    #[arg(long, value_name = "FILE", help_heading = "Filtering")]
+    pub files_from: Option<String>,
+
+    /// Skip files larger than SIZE (e.g. 500K, 10M, 1G)
+    #[arg(long, value_name = "SIZE", help_heading = "Selection")]
+    pub max_size: Option<String>,
+
+    /// Skip files smaller than SIZE
+    #[arg(long, value_name = "SIZE", help_heading = "Selection")]
+    pub min_size: Option<String>,
+
+    /// Keep the old copy of each replaced or deleted file
+    #[arg(short = 'b', long, help_heading = "Backups")]
+    pub backup: bool,
+
+    /// Put backups in DIR (relative = inside the destination); implies -b
+    #[arg(long, value_name = "DIR", help_heading = "Backups")]
+    pub backup_dir: Option<String>,
+
+    /// Backup suffix (default "~", or none with --backup-dir)
+    #[arg(long, value_name = "SUFFIX", help_heading = "Backups")]
+    pub suffix: Option<String>,
+
+    /// Send the files symlinks point at instead of the links
+    #[arg(short = 'L', long)]
+    pub copy_links: bool,
+
+    /// Don't cross filesystem boundaries
+    #[arg(short = 'x', long)]
+    pub one_file_system: bool,
+
+    /// Limit send rate, KiB/s by default (e.g. 500, 2M); 0 = unlimited
+    #[arg(long, value_name = "RATE")]
+    pub bwlimit: Option<String>,
+
+    /// Delete each source file once the receiver has confirmed it
+    #[arg(long)]
+    pub remove_source_files: bool,
+
+    /// Suppress per-file progress
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
 }

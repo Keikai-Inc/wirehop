@@ -299,6 +299,12 @@ pub struct NetDoc {
     /// VPN is enabled (the startup reconcile-before-enable_vpn is still re-created
     /// by enable_vpn, so it doesn't need this).
     host_node_id: std::sync::Mutex<Option<String>>,
+    /// Local node's ML-DSA-65 keypair for PQ-signing admin and self-owned
+    /// netdoc writes (`pqsig/<key>`). Populated by `configure_vpn_pq_auth` /
+    /// `configure_pq_signing`.
+    pq_keypair: std::sync::Mutex<Option<std::sync::Arc<crate::pq::MlDsaKeypair>>>,
+    /// Effective post-quantum auth policy (`PqRequired` default).
+    pq_auth_mode: std::sync::Mutex<crate::pq::PqAuthMode>,
 }
 
 /// Author-validation enforcement level for replicated doc entries (C1).
@@ -394,10 +400,16 @@ impl NetDoc {
         }
         let router = builder.spawn();
 
-        // C1 validation: an explicit env override pins the mode; otherwise start in
-        // Observe and let record_founder_anchor upgrade to Enforce once a trust
-        // anchor is known (anchor-conditional default — see ValidationMode).
+        // C1 validation: an explicit env override pins the mode; otherwise a
+        // newly-created (non-federated) warren defaults to Enforce immediately,
+        // while federated joins start in Observe and upgrade to Enforce in
+        // `record_founder_anchor` once the founder anchor is recorded.
         let env_validation = ValidationMode::from_env_opt();
+        let initial_validation = env_validation.unwrap_or(if !federated {
+            ValidationMode::Enforce
+        } else {
+            ValidationMode::Observe
+        });
 
         Ok(Self {
             _router: router,
@@ -415,15 +427,42 @@ impl NetDoc {
             #[cfg(unix)]
             vpn,
             reach_cache: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
-            validation_mode: std::sync::Mutex::new(
-                env_validation.unwrap_or(ValidationMode::Observe),
-            ),
+            validation_mode: std::sync::Mutex::new(initial_validation),
             validation_env_pinned: env_validation.is_some(),
             entry_authors: std::sync::Mutex::new(std::collections::HashMap::new()),
             founder_author: std::sync::Mutex::new(None),
             admin_authors: std::sync::Mutex::new(std::collections::HashSet::new()),
             host_node_id: std::sync::Mutex::new(None),
+            pq_keypair: std::sync::Mutex::new(None),
+            pq_auth_mode: std::sync::Mutex::new(crate::pq::PqAuthMode::PqRequired),
         })
+    }
+
+    /// Configure PQ signing of netdoc writes (`pqsig/<key>` companion entries)
+    /// using this node's ML-DSA-65 keypair and PQ auth policy.
+    pub fn configure_pq_signing(
+        &self,
+        keypair: std::sync::Arc<crate::pq::MlDsaKeypair>,
+        mode: crate::pq::PqAuthMode,
+    ) {
+        *self.pq_keypair.lock().unwrap() = Some(keypair);
+        *self.pq_auth_mode.lock().unwrap() = mode;
+    }
+
+    /// Configure mutual post-quantum (`ML-DSA-65` + optional Warren PSK) peer
+    /// authentication on this node's VPN data plane AND PQ netdoc signing from `config_dir`.
+    #[cfg(unix)]
+    pub fn configure_vpn_pq_auth(&self, config_dir: &Path) -> Result<()> {
+        let keypair = crate::pq::load_or_generate_ml_dsa_identity(config_dir)?;
+        let psk = crate::pq::load_warren_psk(config_dir)?;
+        let mode = crate::pq::effective_pq_auth_mode(config_dir);
+        self.configure_pq_signing(std::sync::Arc::new(keypair.clone()), mode);
+        self.vpn.set_pq_auth(hop_vpn::PqDataplaneConfig {
+            mode,
+            keypair,
+            psk,
+        });
+        Ok(())
     }
 
     /// Record this host's own node-id so `reconcile` never revokes the founder's
@@ -1698,10 +1737,28 @@ impl NetDoc {
         // the `vpn_peer_ips` guard above.
         if !ip_owner.is_empty() {
             let mut fwd: HashMap<std::net::Ipv4Addr, hop_vpn::Route> = HashMap::with_capacity(ip_owner.len());
+            let mut ml_dsa_pubs: HashMap<iroh::PublicKey, crate::pq::MlDsaPublicKey> = HashMap::new();
+            let peer_pq_by_node: HashMap<String, crate::pq::MlDsaPublicKey> = self
+                .list_peers()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|p| {
+                    let raw = p.ml_dsa_pub.as_deref()?;
+                    let pk = crate::pq::MlDsaPublicKey::from_b64(raw).ok()?;
+                    Some((p.node_id, pk))
+                })
+                .collect();
             for (addr, owner) in ip_owner.iter() {
                 if let Some((endpoint, relay)) = self.resolve_endpoint_for(*addr, Some(owner.clone())).await {
+                    if let Some(pq_pk) = peer_pq_by_node.get(owner) {
+                        ml_dsa_pubs.insert(endpoint, pq_pk.clone());
+                    }
                     fwd.insert(*addr, hop_vpn::Route { endpoint, relay });
                 }
+            }
+            if !ml_dsa_pubs.is_empty() {
+                self.vpn.roster().replace_ml_dsa_pubs(ml_dsa_pubs);
             }
             self.vpn.roster().set_routes(fwd);
             self.vpn.roster().set_members(ip_owner);
@@ -1791,10 +1848,30 @@ impl NetDoc {
     }
 
     /// Look up a host's tags from the document (empty if unset).
+    /// Author-validated under `ValidationMode::Enforce` so another member cannot
+    /// spoof or shadow a host's tags.
     pub async fn lookup_host_tags(&self, host_id: &str) -> Result<Vec<String>> {
         let key = format!("tag/{host_id}");
-        let query = Query::single_latest_per_key().key_exact(key.as_bytes()).build();
-        let Some(entry) = self.doc.get_one(query).await.context("get_one tag")? else {
+        let mode = self.validation_mode();
+        let bindings = if mode == ValidationMode::Enforce {
+            self.vouched_authors().await
+        } else {
+            std::collections::HashMap::new()
+        };
+        let query = Query::key_exact(key.as_bytes()).include_empty().build();
+        let stream = self.doc.get_many(query).await.context("get_many tag")?;
+        let mut stream = std::pin::pin!(stream);
+        let mut best: Option<iroh_docs::Entry> = None;
+        while let Some(entry) = stream.next().await {
+            let entry = entry.context("reading tag entry")?;
+            if !self_entry_author_ok(Some(host_id), &entry.author(), &bindings, mode) {
+                continue;
+            }
+            if best.as_ref().is_none_or(|b| entry.timestamp() > b.timestamp()) {
+                best = Some(entry);
+            }
+        }
+        let Some(entry) = best else {
             return Ok(Vec::new());
         };
         if entry.content_len() == 0 {
@@ -1805,21 +1882,42 @@ impl NetDoc {
     }
 
     /// All host-tag entries (`node_id → tags`) from the document.
+    /// Author-validated under `ValidationMode::Enforce` and picks the latest
+    /// validated entry per host.
     pub async fn list_host_tags(&self) -> Result<std::collections::HashMap<String, Vec<String>>> {
-        let query = Query::key_prefix(b"tag/").build();
+        let mode = self.validation_mode();
+        let bindings = if mode == ValidationMode::Enforce {
+            self.vouched_authors().await
+        } else {
+            std::collections::HashMap::new()
+        };
+        let query = Query::key_prefix(b"tag/").include_empty().build();
         let stream = self.doc.get_many(query).await.context("get_many tag")?;
         let mut stream = std::pin::pin!(stream);
-        let mut out = std::collections::HashMap::new();
+        let mut latest: std::collections::HashMap<String, iroh_docs::Entry> =
+            std::collections::HashMap::new();
         while let Some(entry) = stream.next().await {
             let entry = entry.context("reading tag entry")?;
+            let key = String::from_utf8_lossy(entry.key());
+            let Some(node) = key.strip_prefix("tag/") else { continue };
+            if !self_entry_author_ok(Some(node), &entry.author(), &bindings, mode) {
+                continue;
+            }
+            if latest
+                .get(node)
+                .is_none_or(|prev| entry.timestamp() > prev.timestamp())
+            {
+                latest.insert(node.to_string(), entry);
+            }
+        }
+        let mut out = std::collections::HashMap::new();
+        for (node, entry) in latest {
             if entry.content_len() == 0 {
                 continue;
             }
-            let key = String::from_utf8_lossy(entry.key());
-            let Some(node) = key.strip_prefix("tag/") else { continue };
             let bytes = self.fs_store.get_bytes(entry.content_hash()).await?;
             let tags: Vec<String> = serde_json::from_slice(&bytes).unwrap_or_default();
-            out.insert(node.to_string(), tags);
+            out.insert(node, tags);
         }
         Ok(out)
     }
@@ -1848,8 +1946,15 @@ impl NetDoc {
 
     /// All advertised routes across the warren as `(gateway_node_id, RouteAdvert)`.
     /// Reads the shared doc plus each imported member self-doc (a read-ticket
-    /// member's routes live only in its self-doc), deduped by `(node, cidr)`.
+    /// member's routes live only in its self-doc), deduped by `(node, cidr)`,
+    /// and author-validated under `ValidationMode::Enforce`.
     pub async fn list_routes(&self) -> Result<Vec<(String, RouteAdvert)>> {
+        let mode = self.validation_mode();
+        let bindings = if mode == ValidationMode::Enforce {
+            self.vouched_authors().await
+        } else {
+            std::collections::HashMap::new()
+        };
         let member_docs: Vec<Doc> =
             self.member_docs.read().await.values().map(|(d, _)| d.clone()).collect();
         let mut out: Vec<(String, RouteAdvert)> = Vec::new();
@@ -1866,6 +1971,9 @@ impl NetDoc {
                 let key = String::from_utf8_lossy(entry.key()).into_owned();
                 let Some(rest) = key.strip_prefix(KEY_ROUTE_PREFIX) else { continue };
                 let Some((node_id, _cidr_key)) = rest.split_once('/') else { continue };
+                if !self_entry_author_ok(Some(node_id), &entry.author(), &bindings, mode) {
+                    continue;
+                }
                 let bytes = self.fs_store.get_bytes(entry.content_hash()).await?;
                 let Ok(advert) = serde_json::from_slice::<RouteAdvert>(&bytes) else { continue };
                 if seen.insert((node_id.to_string(), advert.cidr.clone())) {
@@ -1893,23 +2001,43 @@ impl NetDoc {
     }
 
     /// All posture entries (`node_id → attrs`) from the document.
+    /// Author-validated under `ValidationMode::Enforce`.
     pub async fn list_posture(
         &self,
     ) -> Result<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>> {
-        let query = Query::key_prefix(b"posture/").build();
+        let mode = self.validation_mode();
+        let bindings = if mode == ValidationMode::Enforce {
+            self.vouched_authors().await
+        } else {
+            std::collections::HashMap::new()
+        };
+        let query = Query::key_prefix(b"posture/").include_empty().build();
         let stream = self.doc.get_many(query).await.context("get_many posture")?;
         let mut stream = std::pin::pin!(stream);
-        let mut out = std::collections::HashMap::new();
+        let mut latest: std::collections::HashMap<String, iroh_docs::Entry> =
+            std::collections::HashMap::new();
         while let Some(entry) = stream.next().await {
             let entry = entry.context("reading posture entry")?;
+            let key = String::from_utf8_lossy(entry.key());
+            let Some(node) = key.strip_prefix("posture/") else { continue };
+            if !self_entry_author_ok(Some(node), &entry.author(), &bindings, mode) {
+                continue;
+            }
+            if latest
+                .get(node)
+                .is_none_or(|prev| entry.timestamp() > prev.timestamp())
+            {
+                latest.insert(node.to_string(), entry);
+            }
+        }
+        let mut out = std::collections::HashMap::new();
+        for (node, entry) in latest {
             if entry.content_len() == 0 {
                 continue;
             }
-            let key = String::from_utf8_lossy(entry.key());
-            let Some(node) = key.strip_prefix("posture/") else { continue };
             let bytes = self.fs_store.get_bytes(entry.content_hash()).await?;
             let attrs = serde_json::from_slice(&bytes).unwrap_or_default();
-            out.insert(node.to_string(), attrs);
+            out.insert(node, attrs);
         }
         Ok(out)
     }
@@ -2034,10 +2162,10 @@ impl NetDoc {
 
     /// Authored Cedar policy text appended to the generated default reach policy
     /// (Phase 3), read from `acl/cedar`. `None` until an operator sets one.
+    /// Uses author-filtered latest lookup so a non-admin cannot shadow an admin policy.
     pub async fn get_authored_policy(&self) -> Option<String> {
-        let query = Query::single_latest_per_key().key_exact(b"acl/cedar").build();
-        match self.doc.get_one(query).await {
-            Ok(Some(e)) if e.content_len() > 0 && self.validate_entry(e.key(), e.author()) => self
+        match self.latest_validated_entry(b"acl/cedar").await {
+            Ok(Some(e)) if e.content_len() > 0 => self
                 .fs_store
                 .get_bytes(e.content_hash())
                 .await
@@ -2049,19 +2177,21 @@ impl NetDoc {
 
     /// Set the authored Cedar policy text (Phase 3). Validated by the caller.
     pub async fn set_authored_policy(&self, policy: &str) -> Result<()> {
+        let bytes = policy.as_bytes().to_vec();
         self.doc
-            .set_bytes(self.author, b"acl/cedar".to_vec(), policy.as_bytes().to_vec())
+            .set_bytes(self.author, b"acl/cedar".to_vec(), bytes.clone())
             .await
             .context("writing authored Cedar policy")?;
+        self.sign_pq_companion(&self.doc, "acl/cedar", &bytes).await;
         self.invalidate_reach_cache().await;
         Ok(())
     }
 
     /// The warren's MagicDNS domain (doc `network/domain`, default `hop`).
     /// A named warren sets `<warren-name>.hop`; unnamed falls back to `hop`.
+    /// Uses author-filtered latest lookup so non-admins cannot hijack the domain.
     pub async fn network_domain(&self) -> String {
-        let query = Query::single_latest_per_key().key_exact(b"network/domain").build();
-        match self.doc.get_one(query).await {
+        match self.latest_validated_entry(b"network/domain").await {
             Ok(Some(e)) if e.content_len() > 0 => self
                 .fs_store
                 .get_bytes(e.content_hash())
@@ -2076,10 +2206,12 @@ impl NetDoc {
 
     /// Set the warren's MagicDNS domain.
     pub async fn set_network_domain(&self, domain: &str) -> Result<()> {
+        let bytes = domain.as_bytes().to_vec();
         self.doc
-            .set_bytes(self.author, b"network/domain".to_vec(), domain.as_bytes().to_vec())
+            .set_bytes(self.author, b"network/domain".to_vec(), bytes.clone())
             .await
             .context("writing network domain")?;
+        self.sign_pq_companion(&self.doc, "network/domain", &bytes).await;
         Ok(())
     }
 
@@ -2261,6 +2393,12 @@ impl NetDoc {
                 // as an overlapping-subnet gateway.
                 site_id: self.claim_site_id(host_node_id).await.ok(),
                 sandbox: crate::sandbox::SandboxPolicy::default(),
+                ml_dsa_pub: self
+                    .meta_path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .and_then(|dir| crate::pq::load_ml_dsa_identity(dir).ok().flatten())
+                    .map(|kp| kp.public_key_b64()),
             };
             if let Err(e) = self.put_peer(&me).await {
                 tracing::warn!("vpn: self-member registration failed: {e:#}");
@@ -2515,8 +2653,7 @@ impl NetDoc {
     }
 
     async fn lookup_ip_owner(&self, key: &str) -> Result<Option<String>> {
-        let query = Query::single_latest_per_key().key_exact(key.as_bytes()).build();
-        let Some(entry) = self.doc.get_one(query).await.context("get_one ip")? else {
+        let Some(entry) = self.latest_validated_entry(key.as_bytes()).await? else {
             return Ok(None);
         };
         if entry.content_len() == 0 {
@@ -2708,24 +2845,25 @@ impl NetDoc {
     /// final isolation step, gated on hardening imported-self-doc sync (a live
     /// 2-node test showed routing didn't converge without it). See §10.
     async fn put_self(&self, key: &str, value: Vec<u8>) -> Result<()> {
-        self.self_doc()
-            .await?
-            .set_bytes(self.author, key.as_bytes().to_vec(), value.clone())
+        let sdoc = self.self_doc().await?;
+        sdoc.set_bytes(self.author, key.as_bytes().to_vec(), value.clone())
             .await
             .context("writing self-doc entry")?;
+        self.sign_pq_companion(&sdoc, key, &value).await;
         // The shared mirror is best-effort: a read-ticket member (#3b Phase 4)
         // has no write capability on the admin doc — its state lives in the
         // self-doc alone, which readers prefer anyway.
         if let Err(e) = self
             .doc
-            .set_bytes(self.author, key.as_bytes().to_vec(), value)
+            .set_bytes(self.author, key.as_bytes().to_vec(), value.clone())
             .await
         {
             tracing::debug!("netdoc: shared mirror write for {key:?} failed (read-only member?): {e:#}");
+        } else {
+            self.sign_pq_companion(&self.doc, key, &value).await;
         }
         Ok(())
     }
-
 
     // ── Peers ────────────────────────────────────────────────────────────
 
@@ -2734,25 +2872,22 @@ impl NetDoc {
         let key = format!("{KEY_PEER_PREFIX}{}", peer.node_id);
         let value = serde_json::to_vec(peer).context("serializing peer")?;
         self.doc
-            .set_bytes(self.author, key.into_bytes(), value)
+            .set_bytes(self.author, key.as_bytes().to_vec(), value.clone())
             .await
             .context("writing peer entry")?;
+        self.sign_pq_companion(&self.doc, &key, &value).await;
         self.invalidate_reach_cache().await;
         Ok(())
     }
 
     /// Fetch a single peer by node id, if present (and not tombstoned).
+    /// Filters by `validate_entry` BEFORE picking the latest timestamp so a
+    /// non-admin write-ticket holder cannot shadow a legitimate peer entry.
     pub async fn get_peer(&self, node_id: &str) -> Result<Option<Peer>> {
         let key = format!("{KEY_PEER_PREFIX}{node_id}");
-        let query = Query::single_latest_per_key().key_exact(key.as_bytes()).build();
-        let Some(entry) = self.doc.get_one(query).await.context("get_one peer")? else {
+        let Some(entry) = self.latest_validated_entry(key.as_bytes()).await? else {
             return Ok(None);
         };
-        // Membership grants are admin-owned: a peer entry forged by a non-admin
-        // is ignored in enforce mode (C1).
-        if !self.validate_entry(entry.key(), entry.author()) {
-            return Ok(None);
-        }
         self.decode_entry(&entry).await
     }
 
@@ -2767,9 +2902,10 @@ impl NetDoc {
         let key = format!("{KEY_ROLE_PREFIX}{}", role.name);
         let value = serde_json::to_vec(role).context("serializing role")?;
         self.doc
-            .set_bytes(self.author, key.into_bytes(), value)
+            .set_bytes(self.author, key.as_bytes().to_vec(), value.clone())
             .await
             .context("writing role entry")?;
+        self.sign_pq_companion(&self.doc, &key, &value).await;
         self.invalidate_reach_cache().await;
         Ok(())
     }
@@ -2790,9 +2926,10 @@ impl NetDoc {
         let key = format!("{KEY_REVOCATION_PREFIX}{node_id}");
         let value = serde_json::to_vec(&rev).context("serializing revocation")?;
         self.doc
-            .set_bytes(self.author, key.into_bytes(), value)
+            .set_bytes(self.author, key.as_bytes().to_vec(), value.clone())
             .await
             .context("writing revocation entry")?;
+        self.sign_pq_companion(&self.doc, &key, &value).await;
         // Tombstone the peer entry so it no longer authorizes.
         let peer_key = format!("{KEY_PEER_PREFIX}{node_id}");
         self.doc
@@ -2804,39 +2941,57 @@ impl NetDoc {
     }
 
     /// Every node with a valid (non-cleared, author-validated) revocation.
+    /// Filters by `validate_entry` BEFORE picking the latest timestamp per key
+    /// so a non-admin cannot shadow or clear an admin revocation.
     async fn revoked_nodes(&self) -> std::collections::HashSet<String> {
-        let mut out = std::collections::HashSet::new();
-        let Ok(s) = self.doc.get_many(Query::single_latest_per_key().key_prefix(KEY_REVOCATION_PREFIX.as_bytes()).build()).await
+        let mut latest: std::collections::HashMap<String, iroh_docs::Entry> =
+            std::collections::HashMap::new();
+        let Ok(s) = self
+            .doc
+            .get_many(
+                Query::key_prefix(KEY_REVOCATION_PREFIX.as_bytes())
+                    .include_empty()
+                    .build(),
+            )
+            .await
         else {
-            return out;
+            return std::collections::HashSet::new();
         };
         let mut s = std::pin::pin!(s);
         while let Some(Ok(entry)) = s.next().await {
-            if entry.content_len() == 0 || !self.validate_entry(entry.key(), entry.author()) {
+            if !self.validate_entry(entry.key(), entry.author()) {
                 continue;
             }
-            if let Some(id) = String::from_utf8_lossy(entry.key()).strip_prefix(KEY_REVOCATION_PREFIX) {
-                out.insert(id.to_string());
+            let Some(id) = String::from_utf8_lossy(entry.key())
+                .strip_prefix(KEY_REVOCATION_PREFIX)
+                .map(String::from)
+            else {
+                continue;
+            };
+            if latest
+                .get(&id)
+                .is_none_or(|prev| entry.timestamp() > prev.timestamp())
+            {
+                latest.insert(id, entry);
             }
         }
-        out
+        latest
+            .into_iter()
+            .filter(|(_, e)| e.content_len() > 0)
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// Whether a peer has been revoked.
+    /// Filters by `validate_entry` BEFORE selecting the latest timestamp so a
+    /// revoked member with a write ticket cannot write a newer tombstone to
+    /// un-revoke itself.
     pub async fn is_revoked(&self, node_id: &str) -> Result<bool> {
         let key = format!("{KEY_REVOCATION_PREFIX}{node_id}");
-        let query = Query::single_latest_per_key().key_exact(key.as_bytes()).build();
-        // A revocation only counts if it passes author validation — in enforce
-        // mode a revocation forged by a non-admin must not lock anyone out (C1).
-        // A content-empty entry is a CLEARED revocation (see `clear_revocation`),
-        // i.e. a tombstone-over-the-tombstone — treat it as NOT revoked so an admin
-        // can re-admit a previously-revoked node (e.g. heal a founder self-revoke).
-        match self.doc.get_one(query).await.context("get_one revocation")? {
-            Some(entry) => {
-                Ok(entry.content_len() > 0 && self.validate_entry(entry.key(), entry.author()))
-            }
-            None => Ok(false),
-        }
+        Ok(self
+            .latest_validated_entry(key.as_bytes())
+            .await?
+            .is_some_and(|e| e.content_len() > 0))
     }
 
     /// Clear a revocation (un-revoke): delete the `revocation/<id>` entry so
@@ -3199,6 +3354,82 @@ impl NetDoc {
 
     // ── Internals ────────────────────────────────────────────────────────
 
+    /// Write a post-quantum (`ML-DSA-65`) companion signature at `pqsig/<key>`
+    /// over `(key, sha256(value))` whenever this node has a configured PQ keypair.
+    async fn sign_pq_companion(&self, doc: &Doc, key: &str, value: &[u8]) {
+        use sha2::{Digest, Sha256};
+        let kp = self.pq_keypair.lock().unwrap().clone();
+        let Some(kp) = kp else { return };
+        let digest = hex::encode(Sha256::digest(value));
+        let Ok(envelope) = crate::pq::PqSignedEnvelope::sign(&kp, key.as_bytes(), digest) else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(&envelope) else { return };
+        let sig_key = format!("pqsig/{key}");
+        if let Err(e) = doc.set_bytes(self.author, sig_key.into_bytes(), bytes).await {
+            tracing::debug!("netdoc: writing PQ companion signature for {key:?} failed: {e:#}");
+        }
+    }
+
+    /// Verify that `key`/`value` has a valid `ML-DSA-65` companion signature
+    /// (`pqsig/<key>`) signed by `expected_pk`. Rejects missing, tampered, or
+    /// wrong-key signatures.
+    pub async fn verify_entry_pq_signature(
+        &self,
+        key: &str,
+        value: &[u8],
+        expected_pk: &crate::pq::MlDsaPublicKey,
+    ) -> bool {
+        use sha2::{Digest, Sha256};
+        let expected_digest = hex::encode(Sha256::digest(value));
+        let sig_key = format!("pqsig/{key}");
+        let Ok(stream) = self
+            .doc
+            .get_many(Query::key_exact(sig_key.as_bytes()).build())
+            .await
+        else {
+            return false;
+        };
+        let mut stream = std::pin::pin!(stream);
+        while let Some(Ok(entry)) = stream.next().await {
+            if entry.content_len() == 0 {
+                continue;
+            }
+            let Ok(bytes) = self.fs_store.get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            let Ok(env) = serde_json::from_slice::<crate::pq::PqSignedEnvelope>(&bytes) else {
+                continue;
+            };
+            if env.payload == expected_digest
+                && env.verify(key.as_bytes(), Some(expected_pk)).is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Return the latest entry for `key` that passes [`validate_entry`].
+    /// Filters by author validation BEFORE choosing the newest timestamp so an
+    /// unauthorized write-ticket holder can never shadow a valid entry.
+    async fn latest_validated_entry(&self, key: &[u8]) -> Result<Option<iroh_docs::Entry>> {
+        let query = Query::key_exact(key).include_empty().build();
+        let stream = self.doc.get_many(query).await.context("get_many exact")?;
+        let mut stream = std::pin::pin!(stream);
+        let mut best: Option<iroh_docs::Entry> = None;
+        while let Some(entry) = stream.next().await {
+            let entry = entry.context("reading entry")?;
+            if !self.validate_entry(entry.key(), entry.author()) {
+                continue;
+            }
+            if best.as_ref().is_none_or(|b| entry.timestamp() > b.timestamp()) {
+                best = Some(entry);
+            }
+        }
+        Ok(best)
+    }
+
     /// Decode an entry's content into `T`, returning `None` for tombstones.
     async fn decode_entry<T: for<'de> Deserialize<'de>>(
         &self,
@@ -3279,7 +3510,15 @@ impl NetDoc {
 /// forgery vectors (traffic interception, vIP theft, MagicDNS spoofing) all
 /// hijack one of these.
 fn is_self_owned_key(key: &[u8]) -> bool {
-    const SELF_PREFIXES: &[&[u8]] = &[b"vpn/", b"ip/", b"name/", b"tag/", b"posture/", b"siteid/"];
+    const SELF_PREFIXES: &[&[u8]] = &[
+        b"vpn/",
+        b"ip/",
+        b"name/",
+        b"tag/",
+        b"route/",
+        b"posture/",
+        b"siteid/",
+    ];
     SELF_PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
@@ -3519,7 +3758,7 @@ mod tests {
     async fn test_endpoint() -> Endpoint {
         // Empty builder: no relay, no discovery — purely local, fine for a
         // single-node round-trip test of the schema layer.
-        iroh::endpoint::Builder::empty()
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .bind()
             .await
             .expect("bind test endpoint")
@@ -3540,6 +3779,7 @@ mod tests {
             vpn_endpoint: None,
             site_id: None,
             sandbox: SandboxPolicy::default(),
+            ml_dsa_pub: None,
         }
     }
 

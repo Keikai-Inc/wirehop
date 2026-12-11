@@ -12,6 +12,7 @@ separate files have been consolidated here.
 | [quickstart.md](product/quickstart.md) | Copy-pasteable recipes for the three core jobs (reach a machine · private network · expose a device) — the same commands the first-run acceptance suite gates on |
 | [overview.md](product/overview.md) | Vision, why hop exists, core user flows, architecture diagram |
 | [cli-reference.md](product/cli-reference.md) | Every CLI command with flags and examples |
+| [rsync-scp-parity.md](product/rsync-scp-parity.md) | `hop sync` / `hop cp` versus rsync and scp, flag by flag |
 | [warren.md](product/warren.md) | The warren — hop's zero-config private network: client vs node, role-is-the-access model, onboarding, plus **fleet/RBAC at scale** and the living gap analysis |
 | [data-and-automation.md](product/data-and-automation.md) | The datastore (KV, time-series, cron, secrets, retention), `hop cap` capabilities, and orchestration bindings (HTTP, OAuth proxy, email monitoring) |
 | [remote-access.md](product/remote-access.md) | Interactive shell sessions (persistence, reconnection, connection agent) and file transfer (`hop cp`, `hop sync`, delta + compression) |

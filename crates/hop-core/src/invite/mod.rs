@@ -59,6 +59,11 @@ pub struct InviteToken {
     /// (`peer/ role/ revocation/ …`). `None` for non-warren invites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub founder_author: Option<String>,
+    /// The host's FIPS 204 `ML-DSA-65` post-quantum public key (base64url),
+    /// pinned in the invite so the redeeming client verifies the host's PQ
+    /// identity on first connection (prevents MITM even if Ed25519 is broken).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ml_dsa_pub: Option<String>,
 }
 
 /// Capability tier carried by an invite. Orthogonal axes — session reach,
@@ -529,6 +534,9 @@ pub fn generate_invite_with_tier(
     // warren ticket and founder anchor are granted after auth. An explicit
     // `--name` is kept, since a label is not a capability; the host's own name
     // is delivered after auth instead.
+    let host_ml_dsa_pub = crate::pq::load_or_generate_ml_dsa_identity(config_dir)
+        .ok()
+        .map(|kp| kp.public_key_b64());
     let token = InviteToken {
         node_id: host_public_key.to_string(),
         secret: secret_hex,
@@ -541,6 +549,7 @@ pub fn generate_invite_with_tier(
         warren_ticket: None,
         tier,
         founder_author: None,
+        host_ml_dsa_pub,
     };
     encode_invite(&token)
 }
@@ -651,6 +660,7 @@ mod tests {
             warren_ticket: None,
             tier: InviteTier::default(),
             founder_author: None,
+            host_ml_dsa_pub: None,
         };
         let json = serde_json::to_string(&token).unwrap();
         assert!(!json.contains("role"), "Peer role should not be serialized: {json}");
@@ -670,6 +680,7 @@ mod tests {
             warren_ticket: None,
             tier: InviteTier::default(),
             founder_author: None,
+            host_ml_dsa_pub: None,
         };
         let json = serde_json::to_string(&token).unwrap();
         assert!(json.contains(r#""role":"creator""#), "Creator role should be serialized: {json}");
@@ -696,6 +707,7 @@ mod tests {
             warren_ticket: None,
             tier: InviteTier::default(),
             founder_author: None,
+            host_ml_dsa_pub: None,
         };
         // No warren ticket → Client.
         assert_eq!(t.effective_tier(), InviteTier::Client);
@@ -724,6 +736,7 @@ mod tests {
             warren_ticket: Some("docticketblob".into()),
             tier: InviteTier::default(),
             founder_author: None,
+            host_ml_dsa_pub: None,
         };
         let json = serde_json::to_string(&token).unwrap();
         let back: InviteToken = serde_json::from_str(&json).unwrap();

@@ -27,7 +27,7 @@ with structured output:
 | `hop fleet status` | `{"namespace","members","roles","snapshot_age_secs"}` |
 | `hop fleet list` | `{"namespace","members":[{node_id,name,role,online,vip,tags,this_node}],"known_hosts":[...]}` |
 | `hop cron list` | `{"jobs":[{id,name,enabled,schedule,targets,tags,last_run,next_run}]}` |
-| `hop cp` / `hop sync` | `{"files_transferred","files_skipped","files_deleted","dirs_created","bytes_transferred","bytes_saved","elapsed_ms","errors"}` |
+| `hop cp` / `hop sync` | `{"files_transferred","files_skipped","files_deleted","dirs_created","bytes_transferred","bytes_saved","elapsed_ms","errors","files_removed","deletes_withheld"}` (one object per source/leg) |
 | `hop audit` | one JSON object per line (OTel-aligned export schema) |
 | `hop fleet grep` / `hop fleet search` | one aggregated JSON object |
 | `hop debug net-stats` | raw counters snapshot |
@@ -308,33 +308,89 @@ echo "data" | hop exec myhost -- wc -l
 
 ## Transfer
 
-### `hop cp [-r] <paths...>`
+### `hop cp [-r] <sources...> <dest>`
 
-Copy files to/from a remote host. Use `host:path` syntax for remote paths.
+Copy files to/from a remote host, scp-style. Use `host:path` syntax for remote paths.
+
+| Form | Behaviour |
+|---|---|
+| `hop cp f host:/tmp/` | `f` lands in `/tmp/` |
+| `hop cp f host:/tmp/new.txt` | `f` is written **as** `new.txt` when that is not an existing directory |
+| `hop cp host:/etc/hosts ./myhosts` | the file is written as `./myhosts` |
+| `hop cp -r dir host:/x` / `dir/` | `/x/dir/...` / contents of `dir` in `/x` (trailing slash = contents) |
+| `hop cp 'host:/var/log/*.log' ./logs/` | remote glob in the last component (quote it); directories need `-r` |
+| `hop cp host-a:/f host-b:/g` | remote to remote, relayed through this machine (`scp -3`) |
+| `hop cp host:/a host:/b ./dir/` | several remote sources |
 
 | Flag | Description |
 |---|---|
 | `-r`, `--recursive` | Copy directories recursively |
+| `-l <KBITS>` | scp-style bandwidth limit in Kbit/s |
+| `-q`, `--quiet` | No per-file progress |
+| filtering, size, backup, `-L`, `-x`, `--bwlimit`, `--remove-source-files` | same as `hop sync`, below |
+
+Hidden scp compatibility flags (no-ops): `-p` (modes and times are always kept), `-C` (always compressed), `-3`.
 
 ```bash
 hop cp localfile.txt myhost:/tmp/
 hop cp myhost:/var/log/app.log ./
-hop cp -r ./project myhost:~/backup/
+hop cp -r ./project myhost:~/backup/ --exclude target/ --exclude .git/
 ```
 
-### `hop sync <source> <dest>`
+### `hop sync <sources...> <dest>`
 
-Sync directories with a remote host (rsync-style with delta transfer).
+Sync directories with a remote host (rsync-style with delta transfer). Either
+side may be remote, or both (relayed through this machine). Several sources
+may precede the destination.
 
 | Flag | Description |
 |---|---|
 | `--delete` | Delete extraneous files from destination |
+| `--delete-excluded` | Also delete excluded files from destination (implies `--delete`) |
+| `--max-delete <N>` | Delete at most N paths |
 | `-n`, `--dry-run` | Show what would be transferred without doing it |
 | `-i`, `--itemize-changes` | Show itemized list of changes per file |
 | `--stats` | Show detailed transfer statistics |
-| `--no-progress` | Suppress per-file progress (show only filenames) |
+| `--no-progress`, `-q` | Suppress per-file progress (show only filenames) |
+| `-u`, `--update` | Skip files that are newer on the receiver |
+| `--existing` | Only update files that already exist on the receiver |
+| `--ignore-existing` | Skip files that already exist on the receiver |
+| `--size-only` | Files of equal size are unchanged |
+| `-I`, `--ignore-times` | Transfer every file |
+| `-W`, `--whole-file` | No delta algorithm |
+| `-C`, `--cvs-exclude` | Exclude the CVS/VCS file set and honour `.cvsignore` |
 
-Hidden compatibility flags (no-ops): `-a`/`--archive`, `-z`/`--compress`, `-P`, `--progress`, `-H`/`--human-readable`.
+Shared with `hop cp`:
+
+| Flag | Description |
+|---|---|
+| `--exclude <PATTERN>` | Skip matching paths (repeatable) |
+| `--include <PATTERN>` | Don't skip matching paths (repeatable) |
+| `--exclude-from <FILE>` / `--include-from <FILE>` | Patterns from a file (`-` = stdin) |
+| `-f`, `--filter <RULE>` | rsync rule: `- pat`, `+ pat`, `P pat` (protect), `: FILE` / `:- FILE` (per-directory merge), `. FILE` (merge), `!` (clear) |
+| `-F` | Per-directory `.rsync-filter` files; `-FF` also excludes them |
+| `--files-from <FILE>` | Transfer only the listed paths (relative to the source) |
+| `--max-size` / `--min-size <SIZE>` | Skip files outside the range (`500K`, `10M`, `1G`) |
+| `-b`, `--backup` | Keep replaced/deleted files as `name~` |
+| `--backup-dir <DIR>` | Keep them under DIR instead (relative = inside the destination; protected from `--delete`) |
+| `--suffix <S>` | Backup suffix |
+| `-L`, `--copy-links` | Send what symlinks point at |
+| `-x`, `--one-file-system` | Don't cross mount points |
+| `--bwlimit <RATE>` | Send at most RATE (KiB/s by default; `2M` etc.) |
+| `--remove-source-files` | Delete each source file after the receiver confirms it |
+
+Patterns follow rsync: `name` matches at any depth, `/name` only at the root,
+a trailing `/` matches directories only, `*` stays within a path component,
+`**` crosses them, `dir/***` matches a directory and everything in it. Rules
+apply in command-line order and the first match wins. Excluded destination
+files are never deleted unless `--delete-excluded`.
+
+Hidden compatibility flags (no-ops): `-a`/`--archive`, `-z`/`--compress`, `-P`, `--progress`, `-H`/`--human-readable`, `-c`/`--checksum` (contents are always hashed), `-r`, `-l`, `-p`, `-t`, `-o`, `-g`, `-D`; `--delete-before/-during/-after/-delay` imply `--delete`.
+
+Filters, selection, `-L`, `-x`, `--bwlimit` and `--remove-source-files` on a
+**pull**, and backups / `-W` on a **push**, need the host to run a hop that
+speaks transfer features v3; an older host is refused with an "upgrade hop on
+the host" error rather than silently ignoring the option.
 
 ```bash
 hop sync ./src myhost:~/project/src
@@ -342,7 +398,11 @@ hop sync --delete myhost:~/data ./local-data
 hop sync -n ./src myhost:~/src          # dry run
 hop sync -i ./src myhost:~/src          # itemize changes
 hop sync --stats ./src myhost:~/src     # detailed stats
+hop sync --exclude target/ --exclude node_modules --filter ':- .gitignore' ./repo/ myhost:~/repo
+hop sync --delete --backup-dir .old ./site/ web-1:/srv/site
 ```
+
+See [rsync / scp parity](rsync-scp-parity.md) for the full feature comparison.
 
 ---
 
@@ -1201,8 +1261,8 @@ These commands are hidden from `--help` and used internally by hop.
 |---|---|
 | `__sandbox-shell --policy <JSON> -- <shell_args...>` | Apply sandbox policy and exec a shell (Linux PTY sandboxing) |
 | `__ps` | List processes without setuid (works inside macOS sandbox) |
-| `__transfer-helper --mode <MODE> --dest <PATH> [--compression <SPEC>] [--chunk-size <N>]` | Privilege-separated transfer helper (runs as target user) |
+| `__transfer-helper --mode <MODE> --dest <PATH> [--compression <SPEC>] [--chunk-size <N>] [--features-version <N>] [--dry-run]` | Privilege-separated transfer helper (runs as target user) |
 
-**`__transfer-helper` modes:** `receive`, `send`, `sync-receive`
+**`__transfer-helper` modes:** `receive`, `send`, `send-recursive`, `sync-receive`, `sync-send`, `sync-send-delete`
 
 *Last updated: v0.6.33*

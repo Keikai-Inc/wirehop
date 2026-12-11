@@ -108,6 +108,7 @@ pub async fn send_files(
                 total_bytes += n as u64;
                 sizer.record(n as u64);
                 proto::write_message_buffered(send, &TransferMsg::FileData(chunk)).await?;
+                params.throttle(n as u64).await;
                 progress.file_progress(&entry.path, bytes_sent, entry.size);
             }
         } else {
@@ -126,6 +127,7 @@ pub async fn send_files(
                 total_bytes += n as u64;
                 sizer.record(n as u64);
                 proto::write_message_buffered(send, &TransferMsg::FileData(chunk)).await?;
+                params.throttle(n as u64).await;
                 progress.file_progress(&entry.path, bytes_sent, entry.size);
             }
         }
@@ -189,6 +191,7 @@ async fn send_single_file(
             total_bytes += n as u64;
             sizer.record(n as u64);
             proto::write_message_buffered(send, &TransferMsg::FileData(chunk)).await?;
+                params.throttle(n as u64).await;
             progress.file_progress(&entry.path, total_bytes, entry.size);
         }
     } else {
@@ -205,6 +208,7 @@ async fn send_single_file(
             total_bytes += n as u64;
             sizer.record(n as u64);
             proto::write_message_buffered(send, &TransferMsg::FileData(chunk)).await?;
+                params.throttle(n as u64).await;
             progress.file_progress(&entry.path, total_bytes, entry.size);
         }
     }
@@ -550,6 +554,9 @@ pub async fn send_files_with_delta(
                                 &TransferMsg::DeltaOp(op.clone()),
                             )
                             .await?;
+                            if let crate::proto::DeltaOperation::Literal(data) = op {
+                                params.throttle(data.len() as u64).await;
+                            }
                         }
 
                         proto::write_message(send, &TransferMsg::DeltaEnd).await?;
@@ -652,6 +659,7 @@ async fn send_file_data(
             total_bytes += n as u64;
             sizer.record(n as u64);
             proto::write_message_buffered(send, &TransferMsg::FileData(chunk)).await?;
+                params.throttle(n as u64).await;
             progress.file_progress(&entry.path, bytes_sent, entry.size);
         }
     } else {
@@ -669,6 +677,7 @@ async fn send_file_data(
             total_bytes += n as u64;
             sizer.record(n as u64);
             proto::write_message_buffered(send, &TransferMsg::FileData(chunk)).await?;
+                params.throttle(n as u64).await;
             progress.file_progress(&entry.path, bytes_sent, entry.size);
         }
     }

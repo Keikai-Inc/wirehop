@@ -45,8 +45,8 @@ pub mod stats;
 
 #[cfg(unix)]
 pub use dataplane::{
-    DataPlane, GatewayCidrs, GatewayRouteEntry, SiitSlot, SiitState, VpnHooks, VpnInbound,
-    gateway_forwards,
+    DataPlane, GatewayCidrs, GatewayRouteEntry, PqDataplaneConfig, SiitSlot, SiitState, VpnHooks,
+    VpnInbound, gateway_forwards,
 };
 pub use roster::{Roster, RosterTable, Route};
 

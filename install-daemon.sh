@@ -214,6 +214,8 @@ fi
 # Install binary
 chmod +x "${TMPDIR_HOP}/hop"
 info "Installing binary to /usr/local/bin/hop (sudo required)..."
+# A fresh macOS has no /usr/local/bin until something creates it.
+sudo mkdir -p /usr/local/bin
 sudo mv "${TMPDIR_HOP}/hop" /usr/local/bin/hop
 
 # Create hop group and set up config directory permissions

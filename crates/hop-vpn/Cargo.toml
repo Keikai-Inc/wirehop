@@ -13,6 +13,10 @@ tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 serde.workspace = true
+fips204.workspace = true
+zeroize.workspace = true
+sha2.workspace = true
+base64.workspace = true
 # Zero-copy datagram payloads for QUIC sends (same version iroh uses).
 bytes = "1.11.1"
 

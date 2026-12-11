@@ -304,6 +304,7 @@ type ConnectReply = oneshot::Sender<Result<(Connection, Arc<tokio::sync::Semapho
 /// Mutable state owned exclusively by the actor task.
 struct AgentState {
     endpoint: Endpoint,
+    config_dir: Option<std::path::PathBuf>,
     connections: HashMap<PublicKey, Connection>,
     semaphores: HashMap<PublicKey, Arc<tokio::sync::Semaphore>>,
     /// Live multiplexed sessions per host. The pooled connection is shared across
@@ -349,10 +350,11 @@ fn session_dec(active: &mut HashMap<PublicKey, usize>, host_id: &PublicKey) {
 }
 
 /// Spawn the agent actor and return a handle.
-fn spawn_agent_actor(endpoint: Endpoint) -> AgentHandle {
+fn spawn_agent_actor(endpoint: Endpoint, config_dir: Option<std::path::PathBuf>) -> AgentHandle {
     let (tx, rx) = mpsc::channel(64);
     let state = AgentState {
         endpoint,
+        config_dir,
         connections: HashMap::new(),
         semaphores: HashMap::new(),
         active: HashMap::new(),
@@ -409,15 +411,17 @@ async fn run_agent_actor(mut rx: mpsc::Receiver<AgentCommand>, mut state: AgentS
                 tracing::debug!("actor: spawning new connect for {} (pool size: {})", host_id.fmt_short(), state.connections.len());
                 state.pending.insert(host_id, vec![reply]);
                 let endpoint = state.endpoint.clone();
+                let config_dir = state.config_dir.clone();
                 let tx = state.tx.clone();
                 tokio::spawn(async move {
-                    let result = do_connect(&endpoint, host_id, relay_url.clone()).await;
+                    let result = do_connect(&endpoint, config_dir.as_deref(), host_id, relay_url.clone()).await;
                     if let Ok(conn) = &result {
                         spawn_quality_probe(
                             conn.clone(),
                             host_id,
                             relay_url,
                             endpoint.clone(),
+                            config_dir.clone(),
                             AgentHandle { tx: tx.clone() },
                         );
                     }
@@ -726,6 +730,7 @@ fn spawn_quality_probe(
     host_id: PublicKey,
     relay_url: Option<String>,
     endpoint: Endpoint,
+    config_dir: Option<std::path::PathBuf>,
     handle: AgentHandle,
 ) {
     use hop_core::conn_quality::{QualityTracker, replacement_is_better};
@@ -759,7 +764,8 @@ fn spawn_quality_probe(
             if conn.close_reason().is_some() {
                 return; // evicted or replaced while the probe was in flight
             }
-            let path = conn.to_info().selected_path();
+            let paths = conn.paths();
+            let path = paths.iter().find(|p| p.is_selected());
             // Keep the host's direct path on file for the next dial (the path
             // usually goes direct some time after the handshake).
             hop_core::net::note_direct_path(host_id, &conn);
@@ -767,7 +773,7 @@ fn spawn_quality_probe(
             // Loss on the selected path since the last probe (reset when the
             // selected path changes: its counters are per path).
             let loss = path.as_ref().and_then(|p| {
-                let s = p.stats()?;
+                let s = p.stats();
                 let now = (p.id(), s.lost_packets, s.udp_tx.datagrams);
                 let prev = last_path.replace(now);
                 match prev {
@@ -797,7 +803,7 @@ fn spawn_quality_probe(
             }
             last_attempt = Some(Instant::now());
             let why = verdict_label(&verdict);
-            let fresh = match do_connect(&endpoint, host_id, relay_url.clone()).await {
+            let fresh = match do_connect(&endpoint, config_dir.as_deref(), host_id, relay_url.clone()).await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!("mux: connection to {host} degraded ({why}); replacement dial failed: {e:#}");
@@ -830,7 +836,10 @@ fn spawn_quality_probe(
                     last_rx = conn.stats().udp_rx.datagrams;
                     last_path = None;
                     q = QualityTracker::default();
-                    q.record(Some(new_rtt), conn.to_info().selected_path().map(|p| p.is_relay()));
+                    q.record(
+                        Some(new_rtt),
+                        conn.paths().iter().find(|p| p.is_selected()).map(|p| p.is_relay()),
+                    );
                     last_attempt = None;
                 }
                 _ => {
@@ -1000,6 +1009,7 @@ fn is_alpn_rejection(e: &anyhow::Error) -> bool {
 /// spawned task — never blocks the actor loop.
 async fn do_connect(
     endpoint: &Endpoint,
+    config_dir: Option<&std::path::Path>,
     host_id: PublicKey,
     relay_url: Option<String>,
 ) -> Result<Connection> {
@@ -1024,6 +1034,64 @@ async fn do_connect(
         match hedged_dial(endpoint, host_id, relay.as_ref(), alpn, MUX_DIAL_TIMEOUT).await {
             Ok(conn) => {
                 tracing::debug!("do_connect: {label} connected to {}", host_id.fmt_short());
+                if let Some(dir) = config_dir {
+                    let expected_pk = hop_core::config::KnownHostsStore::load(dir)
+                        .ok()
+                        .and_then(|kh| kh.host_ml_dsa_pub(&host_id).map(String::from))
+                        .or_else(|| {
+                            std::fs::read_to_string(dir.join(format!("pq-pin-{host_id}.pub")))
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .and_then(|b64| hop_core::pq::MlDsaPublicKey::from_b64(&b64).ok());
+                    let auth_mode = hop_core::pq::effective_pq_auth_mode(dir);
+                    match hop_core::pq::client_pq_handshake(
+                        &conn,
+                        &endpoint.id(),
+                        dir,
+                        expected_pk.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok((server_pk, pq_info)) => {
+                            tracing::info!(
+                                "PQ auth verified for {} (kex={}, auth={}, fp={})",
+                                host_id.fmt_short(),
+                                pq_info.kex_group,
+                                pq_info.auth_label(),
+                                server_pk.fingerprint()
+                            );
+                            hop_core::health::note_pq_session(&pq_info);
+                            // Pin server's verified ML-DSA-65 key in known_hosts if already known and unpinned.
+                            if expected_pk.is_none()
+                                && let Ok(mut kh) = hop_core::config::KnownHostsStore::load(dir)
+                                && kh.set_host_ml_dsa_pub(&host_id, server_pk.to_b64())
+                            {
+                                let _ = kh.save(dir);
+                            }
+                        }
+                        Err(e) if auth_mode == hop_core::pq::PqAuthMode::HybridMigrate && expected_pk.is_none() => {
+                            tracing::warn!(
+                                "Host {} failed PQ auth ({e:#}); reconnecting classically under pq_auth=hybrid_migrate",
+                                host_id.fmt_short()
+                            );
+                            conn.close(0u32.into(), b"pq-migrate-retry");
+                            let legacy = hedged_dial(endpoint, host_id, relay.as_ref(), alpn, MUX_DIAL_TIMEOUT).await?;
+                            let info = hop_core::pq::PqSessionInfo::from_connection(&legacy);
+                            hop_core::health::note_pq_session(&info);
+                            spawn_zombie_watchdog(legacy.clone(), host_id);
+                            return Ok(legacy);
+                        }
+                        Err(e) => {
+                            conn.close(1u32.into(), b"pq-auth-failed");
+                            return Err(e.context(format!(
+                                "post-quantum peer authentication failed for host {}",
+                                host_id.fmt_short()
+                            )));
+                        }
+                    }
+                }
                 spawn_zombie_watchdog(conn.clone(), host_id);
                 return Ok(conn);
             }
@@ -1499,6 +1567,7 @@ fn spawn_pool_flush_watchers(
 /// watchers, or the pool it serves is never flushed on a network change.
 pub fn spawn_mux_listener(
     endpoint: Endpoint,
+    config_dir: std::path::PathBuf,
     sock_paths: &[std::path::PathBuf],
 ) -> Result<tokio::sync::mpsc::Sender<()>> {
     let mut listeners = Vec::new();
@@ -1520,7 +1589,7 @@ pub fn spawn_mux_listener(
         listeners.push(listener);
     }
     // One actor (one pool, one probe per connection) behind every socket.
-    let handle = spawn_agent_actor(endpoint.clone());
+    let handle = spawn_agent_actor(endpoint.clone(), Some(config_dir));
     let flush_tx = spawn_pool_flush_watchers(endpoint, handle.clone());
     let active_sessions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for listener in listeners {
@@ -1595,10 +1664,11 @@ async fn run_agent(config_dir: &Path, daemon: bool, reload_handle: ReloadHandle)
     yield_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let secret_key = config::load_or_generate_identity(config_dir)?;
-    let endpoint = net::create_client_endpoint(secret_key).await?;
+    let _ = hop_core::pq::load_or_generate_ml_dsa_identity(config_dir);
+    let endpoint = net::create_client_endpoint_for_config(secret_key, config_dir).await?;
     let _ = std::fs::remove_file(agent_health_path(config_dir));
     let _ = AGENT_HEALTH_PATH.set(agent_health_path(config_dir));
-    let handle = spawn_agent_actor(endpoint.clone());
+    let handle = spawn_agent_actor(endpoint.clone(), Some(config_dir.to_path_buf()));
     let active_sessions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     tracing::info!("Agent started (PID {})", std::process::id());
@@ -1703,7 +1773,7 @@ mod tests {
     /// host does (`hop-cli/src/main.rs`, before session dispatch).
     async fn ping_host() -> iroh::Endpoint {
         use hop_core::proto::{self, ClientMessage, HostMessage};
-        let host = iroh::endpoint::Builder::empty()
+        let host = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .alpns(vec![hop_core::proto::ALPN_V4.to_vec()])
             .bind()
             .await
@@ -1733,10 +1803,10 @@ mod tests {
     #[tokio::test]
     async fn a_skipped_evict_makes_the_next_hand_out_check_liveness() {
         let host = ping_host().await;
-        let client = iroh::endpoint::Builder::empty().bind().await.unwrap();
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
         let host_id = host.id();
         let conn = client.connect(host.addr(), hop_core::proto::ALPN_V4).await.unwrap();
-        let handle = spawn_agent_actor(client.clone());
+        let handle = spawn_agent_actor(client.clone(), None);
         handle
             .tx
             .send(AgentCommand::ConnectDone { host_id, result: Ok(conn.clone()) })
@@ -1760,14 +1830,14 @@ mod tests {
     #[tokio::test]
     async fn replace_connection_swaps_only_the_measured_connection() {
         let host = ping_host().await;
-        let client = iroh::endpoint::Builder::empty().bind().await.unwrap();
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
         let host_id = host.id();
         let alpn = hop_core::proto::ALPN_V4;
         let old = client.connect(host.addr(), alpn).await.unwrap();
         let new = client.connect(host.addr(), alpn).await.unwrap();
         let stranger = client.connect(host.addr(), alpn).await.unwrap();
 
-        let handle = spawn_agent_actor(client.clone());
+        let handle = spawn_agent_actor(client.clone(), None);
         handle
             .tx
             .send(AgentCommand::ConnectDone { host_id, result: Ok(old.clone()) })
@@ -1796,9 +1866,9 @@ mod tests {
     #[tokio::test]
     async fn flush_spares_a_freshly_dialed_connection() {
         let host = ping_host().await;
-        let client = iroh::endpoint::Builder::empty().bind().await.unwrap();
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
         let conn = client.connect(host.addr(), hop_core::proto::ALPN_V4).await.unwrap();
-        let handle = spawn_agent_actor(client.clone());
+        let handle = spawn_agent_actor(client.clone(), None);
         handle
             .tx
             .send(AgentCommand::ConnectDone { host_id: host.id(), result: Ok(conn.clone()) })
@@ -1813,7 +1883,7 @@ mod tests {
     /// A local hop/4 "host" whose streams send `reply` after `delay` (or never,
     /// with `None`) and otherwise just hold the stream open.
     async fn holding_host(reply: Option<(Duration, &'static [u8])>) -> iroh::Endpoint {
-        let host = iroh::endpoint::Builder::empty()
+        let host = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .alpns(vec![hop_core::proto::ALPN_V4.to_vec()])
             .bind()
             .await
@@ -1845,7 +1915,7 @@ mod tests {
     #[tokio::test]
     async fn proxy_ends_when_the_client_is_gone_and_the_host_is_silent() {
         let host = holding_host(None).await;
-        let client = iroh::endpoint::Builder::empty().bind().await.unwrap();
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
         let conn = client.connect(host.addr(), hop_core::proto::ALPN_V4).await.unwrap();
         let (mut qs, qr) = conn.open_bi().await.unwrap();
         qs.write_all(b"hello").await.unwrap(); // make the stream exist for the host
@@ -1865,7 +1935,7 @@ mod tests {
     #[tokio::test]
     async fn proxy_keeps_a_half_closed_client_reading() {
         let host = holding_host(Some((Duration::from_secs(5), b"late output"))).await;
-        let client = iroh::endpoint::Builder::empty().bind().await.unwrap();
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
         let conn = client.connect(host.addr(), hop_core::proto::ALPN_V4).await.unwrap();
         let (mut qs, qr) = conn.open_bi().await.unwrap();
         qs.write_all(b"x").await.unwrap();

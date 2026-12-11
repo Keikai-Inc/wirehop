@@ -1,6 +1,9 @@
 //! Session parameter negotiation for hop/1 connections.
 
+use std::sync::Arc;
 use std::time::Instant;
+
+use super::options::{RateLimiter, TransferOptions};
 
 use crate::proto::{
     DEFAULT_ZSTD_LEVEL, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, TRANSFER_FEATURES_VERSION,
@@ -20,6 +23,11 @@ pub struct NegotiatedParams {
     /// `min(ours, peer's)` from the `Capabilities` exchange. Gates listing
     /// encoding — see [`Self::chunked_listing`].
     pub features_version: u32,
+    /// Options for this transfer (filters, selection, backups, ...). Shared,
+    /// so cloning params is cheap.
+    pub opts: Arc<TransferOptions>,
+    /// `--bwlimit` pacing for whatever this side sends.
+    pub limiter: Option<Arc<RateLimiter>>,
 }
 
 impl NegotiatedParams {
@@ -29,6 +37,8 @@ impl NegotiatedParams {
             compression: None,
             max_chunk_size: MIN_CHUNK_SIZE,
             features_version: 1,
+            opts: Arc::default(),
+            limiter: None,
         }
     }
 
@@ -40,6 +50,8 @@ impl NegotiatedParams {
             }),
             max_chunk_size: MAX_CHUNK_SIZE,
             features_version: 1,
+            opts: Arc::default(),
+            limiter: None,
         }
     }
 
@@ -61,6 +73,27 @@ impl NegotiatedParams {
             compression: comp,
             max_chunk_size: (chunk_size as usize).clamp(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE),
             features_version: peer_features_version.min(TRANSFER_FEATURES_VERSION),
+            opts: Arc::default(),
+            limiter: None,
+        }
+    }
+
+    /// Attach transfer options, creating the `--bwlimit` limiter.
+    pub fn with_options(mut self, opts: TransferOptions) -> Self {
+        self.limiter = opts.bwlimit.map(RateLimiter::new);
+        self.opts = Arc::new(opts);
+        self
+    }
+
+    /// Whether the peer exchanges [`crate::proto::TransferMsg::Options`].
+    pub fn has_options_msg(&self) -> bool {
+        self.features_version >= 3
+    }
+
+    /// Pace `n` bytes against `--bwlimit`, if set.
+    pub async fn throttle(&self, n: u64) {
+        if let Some(l) = &self.limiter {
+            l.consume(n).await;
         }
     }
 

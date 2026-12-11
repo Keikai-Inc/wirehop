@@ -7,11 +7,29 @@ hop's security implementation: cryptographic identity and secrets, the sandbox (
 
 ## Cryptography
 
-### Ed25519 Identity
+### Ed25519 + ML-DSA-65 Hybrid Post-Quantum Identity & Strict PQ Key Exchange
 
-Each hop node (host or client) has a persistent Ed25519 keypair that serves as its identity. The keypair is used by iroh for QUIC/TLS 1.3 mutual authentication -- all connections are end-to-end encrypted.
+Each hop node (host or client) maintains **two** persistent identity keypairs plus an optional symmetric Warren PSK:
 
-The TLS 1.3 key exchange is hybrid post-quantum (`X25519MLKEM768`) between nodes that both support it, and classical `X25519` with older builds; signatures (the Ed25519 identity) are not post-quantum. See `hop_net::pq_crypto_provider` and [iroh-fork.md](iroh-fork.md) patch 3.
+| Artifact | Algorithm | Storage | Permissions | Purpose |
+|---|---|---|---|---|
+| `identity.json` | `Ed25519` | Config dir | `0600` | iroh QUIC/TLS 1.3 `EndpointId` identity |
+| `identity_pq.json` | `ML-DSA-65` (FIPS 204, 32-byte zeroized seed) | Config dir | `0600` | Mutual post-quantum peer authentication & netdoc `pqsig/` signing |
+| `warren_psk.key` / `HOP_WARREN_PSK` | 256-bit symmetric key (HMAC-SHA256) | Config dir / env | `0600` | Optional defense-in-depth warren symmetric MAC alongside `ML-DSA-65` |
+
+- **Strict PQ Key Exchange (`pq_kex`)**: `hop_net::pq_only_crypto_provider()` restricts peer-to-peer QUIC TLS 1.3 key exchange to hybrid ML-KEM (`X25519MLKEM768`) and sets `max_tls_tickets(0)` so every connection performs a fresh forward-secret hybrid handshake. Under the default `pq_kex = "pq_required"`, classical `X25519`-only peers fail at the TLS handshake. External HTTPS/pkarr CA connections use `Builder::ca_crypto_provider(pq_crypto_provider())` so discovery works without weakening peer-to-peer QUIC. Set `pq_kex = "pq_prefer"` (or `HOP_PQ_KEX=pq_prefer`) only during rolling fleet migration.
+- **TLS-Exporter-Bound Mutual `ML-DSA-65` (+ PSK) Authentication (`pq_auth`)**: Immediately after QUIC handshake completion on BOTH the control plane (`ClientMessage::PqAuthHello` / `HostMessage::PqAuthServerHello` appended at the end of each bincode enum) and the VPN data plane (`hop_net::pq::vpn_pq_handshake_client` / `vpn_pq_handshake_server` on `hop/vpn/1`), both peers derive directional 32-byte challenges via TLS 1.3 `Connection::export_keying_material` bound to `(client_id, server_id, alpn)` and exchange `ML-DSA-65` signatures (+ optional Warren PSK HMAC). Because the proof is bound to the session's unique TLS 1.3 exporter secret, a total break of `Ed25519` cannot forge a handshake or MITM a relayed session, and replaying a proof across sessions fails verification.
+- **Pinning & Policy**: Peer `ml_dsa_pub` keys are pinned in `peers.json`, `known_hosts.json`, `InviteToken.host_ml_dsa_pub` (staged and verified BEFORE transmitting the invite secret), and warren netdocs (`hop-vpn` roster). Default mode is `pq_auth = "pq_required"` (fail-closed); `"hybrid_migrate"` is an explicit rolling-upgrade opt-in.
+- **Netdoc Integrity & Anti-Shadowing**: New and founder-anchored warrens default to `ValidationMode::Enforce`. All single-key and prefix lookups (`get_peer`, `is_revoked`, `revoked_nodes`, `get_authored_policy`, `network_domain`, `lookup_ip_owner`, `list_host_tags`, `list_routes`, `list_posture`) filter by `validate_entry` / `self_entry_author_ok` **before** selecting the newest timestamp (preventing write-ticket shadowing). Admin and self-owned writes also emit `pqsig/<key>` `ML-DSA-65` companion signatures verifiable via `NetDoc::verify_entry_pq_signature`.
+- **VPN IPv6 & Transfer & MCP Hardening**:
+  - `hop-vpn` `ingress_v6` authenticates the remote `EndpointId` against the roster and enforces strict client vIP anti-spoofing identically to IPv4.
+  - `hop-core` transfer `safe_join` canonicalizes the nearest existing ancestor (blocking intermediate-symlink escapes), gates `DeletePath` on `allow_delete`, caps zstd decompression and delta reconstruction expansion, and restricts absolute `--backup-dir`.
+  - `hop-invite` `AttemptLimiter` hard-caps tracked identities (`DEFAULT_MAX_ENTRIES = 4096`), `PendingStore` rejects `max_uses == Some(0)`, `handle_redeem_aggregate_invite` is rate-limited, and secret comparisons use constant-time equality.
+  - `hop-mcp` `hop.script()` enforces `SandboxPolicy` (refusing stdin scripts under command allowlists and applying Seatbelt/Landlock OS confinement), redacts OAuth/API tokens, and writes secret-scrubbed `0600` records to `mcp_audit.jsonl`.
+  - `hop_core::pq::scrub_secrets` redacts HTTP proxy credentials (`Proxy-Authorization`, `http(s)://user:pass@`), `Authorization` headers, `sk-ant-*` tokens, private keys, and `HOP_WARREN_PSK` across logs and audit records.
+- **Adversarial Verification**: Automated in `crates/hop-core/tests/security_adversarial.rs` (classical Ed25519 rejection, cross-session replay rejection, classical X25519 downgrade rejection, live `iroh-relay 1.7.0` v1/v2 rejection + WebSocket ping flood / empty / oversized datagram survival, zero secret/proxy-credential leakage in debug logs, and netdoc PQ signature verification).
+
+See [iroh-fork.md](iroh-fork.md) and [pq-and-iroh-1.6-rollout.md](pq-and-iroh-1.6-rollout.md).
 
 #### Generation and Storage
 
@@ -178,7 +196,7 @@ pub fn derive_secrets_key(identity_key: &[u8; 32]) -> [u8; 32] {
 3. Opens datastore with `Datastore::open_with_secrets(path, secrets_key)`
 4. All `secrets_get/set/delete/list` operations use this key for the session
 
-*Last updated: v0.6.33*
+*Last updated: v0.10.0*
 
 
 ---
@@ -477,7 +495,7 @@ The hop binary re-invokes itself with the `__sandbox-shell` subcommand, applies 
 
 For users: `hop __sandbox-shell --policy <json> -- su - <username>`
 
-*Last updated: v0.6.33*
+*Last updated: v0.10.0*
 
 
 ---

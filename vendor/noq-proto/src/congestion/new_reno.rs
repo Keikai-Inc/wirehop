@@ -1,5 +1,5 @@
-use std::any::Any;
-use std::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
+use core::any::Any;
 
 use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
 use crate::Instant;
@@ -46,6 +46,7 @@ impl Controller for NewReno {
         _now: Instant,
         sent: Instant,
         bytes: u64,
+        _pn: u64,
         app_limited: bool,
         _rtt: &RttEstimator,
     ) {
@@ -89,6 +90,7 @@ impl Controller for NewReno {
         is_persistent_congestion: bool,
         _is_ecn: bool,
         _lost_bytes: u64,
+        _largest_lost_pn: u64,
     ) {
         if sent <= self.recovery_start_time {
             return;
@@ -118,6 +120,8 @@ impl Controller for NewReno {
             congestion_window: self.window(),
             ssthresh: Some(self.ssthresh),
             pacing_rate: None,
+            send_quantum: None,
+            bandwidth_estimate: None,
         }
     }
 

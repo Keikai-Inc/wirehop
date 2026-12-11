@@ -9,7 +9,9 @@
 //! `X25519MLKEM768` key exchange with peers that have it, classical `X25519`
 //! with peers that do not.
 
-use std::collections::BTreeSet;
+pub mod pq;
+
+use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +19,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use iroh::address_lookup::AddrFilter;
 use iroh::endpoint::{Connection, QuicTransportConfig, presets};
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use iroh::{
+    Endpoint, EndpointAddr, PublicKey, RelayMode, RelayProtocolVersion, RelayUrl, SecretKey,
+    TransportAddr,
+};
 
 /// True if `ip` is an overlay address that is only reachable *through* a
 /// tunnel: IPv4 CGNAT `100.64.0.0/10` and IPv6 unique-local `fc00::/7`.
@@ -40,15 +45,17 @@ pub fn is_overlay_addr(ip: IpAddr) -> bool {
 /// so after a network change iroh cannot establish the real new path and the
 /// connection cannot migrate.
 pub fn overlay_addr_filter() -> AddrFilter {
-    AddrFilter::new(|addrs: &BTreeSet<TransportAddr>| {
-        addrs
-            .iter()
-            .filter(|a| match a {
-                TransportAddr::Ip(sa) => !is_overlay_addr(sa.ip()),
-                _ => true,
-            })
-            .cloned()
-            .collect()
+    AddrFilter::new(|addrs: &Vec<TransportAddr>| {
+        Cow::Owned(
+            addrs
+                .iter()
+                .filter(|a| match a {
+                    TransportAddr::Ip(sa) => !is_overlay_addr(sa.ip()),
+                    _ => true,
+                })
+                .cloned()
+                .collect(),
+        )
     })
 }
 
@@ -69,20 +76,112 @@ pub fn transport_config() -> QuicTransportConfig {
         .default_path_max_idle_timeout(Duration::from_secs(20))
         .send_observed_address_reports(true)
         .receive_observed_address_reports(true)
-        .set_max_remote_nat_traversal_addresses(12)
+        .max_remote_nat_traversal_addresses(12)
         .build()
 }
 
+/// Post-quantum key exchange policy for peer-to-peer QUIC handshakes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqKexMode {
+    /// Fail-closed: permit ONLY hybrid post-quantum key exchange (`X25519MLKEM768` /
+    /// ML-KEM hybrid groups). Classical `X25519`-only peers fail the TLS 1.3 handshake.
+    /// Default for all new hosts and warrens.
+    PqRequired,
+    /// Legacy migration mode: prefer `X25519MLKEM768`, permit fallback to `X25519`
+    /// with a warning so pre-PQ peers can still connect during rolling upgrades.
+    PqPrefer,
+}
+
+impl PqKexMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PqRequired => "pq_required",
+            Self::PqPrefer => "pq_prefer",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pq_required" | "required" | "strict" => Some(Self::PqRequired),
+            "pq_prefer" | "prefer" | "hybrid_migrate" | "migrate" => Some(Self::PqPrefer),
+            _ => None,
+        }
+    }
+
+    /// Resolve policy from `HOP_PQ_KEX` env var if set.
+    pub fn from_env_opt() -> Option<Self> {
+        std::env::var("HOP_PQ_KEX").ok().and_then(|v| Self::parse(&v))
+    }
+
+    /// Build the rustls `CryptoProvider` enforcing this KEX policy.
+    pub fn crypto_provider(self) -> Arc<rustls::crypto::CryptoProvider> {
+        match self {
+            Self::PqRequired => pq_only_crypto_provider(),
+            Self::PqPrefer => pq_crypto_provider(),
+        }
+    }
+}
+
+/// True if `group` is a hybrid post-quantum ML-KEM key-exchange group.
+pub fn is_pq_kex_group(group: rustls::NamedGroup) -> bool {
+    matches!(
+        group,
+        rustls::NamedGroup::X25519MLKEM768 | rustls::NamedGroup::secp256r1MLKEM768
+    )
+}
+
+/// Human-readable name for a negotiated TLS 1.3 key-exchange group.
+pub fn kex_group_name(group: Option<rustls::NamedGroup>) -> String {
+    match group {
+        Some(rustls::NamedGroup::X25519MLKEM768) => "X25519MLKEM768".to_string(),
+        Some(rustls::NamedGroup::secp256r1MLKEM768) => "SecP256r1MLKEM768".to_string(),
+        Some(rustls::NamedGroup::X25519) => "X25519".to_string(),
+        Some(other) => format!("{other:?}"),
+        None => "unknown".to_string(),
+    }
+}
+
+/// rustls' aws-lc-rs provider restricted strictly to post-quantum hybrid key exchange
+/// (`X25519MLKEM768` / `SecP256r1MLKEM768`). Classical `X25519`-only peers fail the
+/// TLS 1.3 handshake (fail-closed, eliminating silent KEX downgrade).
+pub fn pq_only_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .retain(|g| is_pq_kex_group(g.name()));
+    debug_assert!(
+        !provider.kx_groups.is_empty(),
+        "aws-lc-rs provider must include X25519MLKEM768"
+    );
+    Arc::new(provider)
+}
+
 /// rustls' aws-lc-rs provider, which offers the hybrid post-quantum
-/// `X25519MLKEM768` key share first and an `X25519` one beside it.
-///
-/// Two endpoints on it negotiate `X25519MLKEM768`. A peer whose provider lacks
-/// ML-KEM (iroh's `ring` default, as in hop builds before this one) picks the
-/// `X25519` share from the same ClientHello, or, when it is the dialer, offers
-/// only `X25519`, which this provider accepts: both fall back to classical key
-/// exchange without a retry.
+/// `X25519MLKEM768` key share first and an `X25519` one beside it (`pq_prefer`).
 pub fn pq_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Parse `HOP_RELAY_MIN_PROTOCOL_VERSION` (`v1`, `v2`, `v3`). Defaults to `V3`
+/// (URL-bound relay handshake, mitigating GHSA-6c8f-xpqm-ff3v).
+pub fn min_relay_protocol_version_from_env() -> RelayProtocolVersion {
+    match std::env::var("HOP_RELAY_MIN_PROTOCOL_VERSION")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("v1" | "1" | "oldest") => RelayProtocolVersion::V1,
+        Some("v2" | "2") => RelayProtocolVersion::V2,
+        Some("v3" | "3") | None => RelayProtocolVersion::V3,
+        Some(other) => {
+            tracing::warn!(
+                "Unknown HOP_RELAY_MIN_PROTOCOL_VERSION={other:?}; enforcing V3"
+            );
+            RelayProtocolVersion::V3
+        }
+    }
 }
 
 /// Which relays an endpoint uses.
@@ -123,21 +222,26 @@ pub struct EndpointOptions {
     /// instead of a random one, so addresses peers remember stay valid across
     /// restarts. `None` keeps iroh's default (random) binding.
     pub port: Option<u16>,
-    /// TLS crypto provider for the QUIC handshake, both directions. Its
-    /// key-exchange groups decide what a connection can negotiate. Defaults to
-    /// [`pq_crypto_provider`].
+    /// TLS crypto provider for the peer-to-peer QUIC handshake, both directions.
+    /// Defaults to [`pq_only_crypto_provider`] (`pq_kex = "pq_required"`).
     pub crypto_provider: Arc<rustls::crypto::CryptoProvider>,
+    /// Minimum iroh relay protocol version accepted when connecting to relays.
+    /// Defaults to [`RelayProtocolVersion::V3`] (URL-bound challenge signature,
+    /// mitigating GHSA-6c8f-xpqm-ff3v).
+    pub min_relay_protocol_version: RelayProtocolVersion,
 }
 
 impl Default for EndpointOptions {
     fn default() -> Self {
+        let kex_mode = PqKexMode::from_env_opt().unwrap_or(PqKexMode::PqRequired);
         Self {
             relays: Relays::Default,
             alpns: Vec::new(),
             online_timeout: Duration::from_secs(10),
             local_discovery: true,
             port: None,
-            crypto_provider: pq_crypto_provider(),
+            crypto_provider: kex_mode.crypto_provider(),
+            min_relay_protocol_version: min_relay_protocol_version_from_env(),
         }
     }
 }
@@ -148,9 +252,17 @@ pub async fn bind(secret_key: SecretKey, opts: &EndpointOptions) -> Result<Endpo
     let mut builder = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
         .relay_mode(opts.relays.mode())
+        .min_relay_protocol_version(opts.min_relay_protocol_version)
+        // Force a fresh forward-secret X25519MLKEM768 handshake on every new
+        // connection (no 0-RTT replay window or 0-RTT ObservedAddr frame mismatch).
+        .max_tls_tickets(0)
         .transport_config(transport_config())
         .addr_filter(overlay_addr_filter())
         .crypto_provider(opts.crypto_provider.clone())
+        // Use pq_prefer (aws-lc-rs with X25519MLKEM768 preferred) for external
+        // HTTPS relay/pkarr/DNS discovery TLS while keeping peer-to-peer QUIC
+        // strictly on `opts.crypto_provider`.
+        .ca_crypto_provider(pq_crypto_provider())
         .alpns(opts.alpns.clone());
     if let Some(port) = opts.port {
         use iroh::endpoint::BindOpts;
@@ -179,14 +291,11 @@ pub async fn bind(secret_key: SecretKey, opts: &EndpointOptions) -> Result<Endpo
 /// Best-effort mDNS address lookup so same-LAN peers find each other's current
 /// address in seconds after a restart or roam. Never fatal.
 pub fn enable_local_discovery(endpoint: &Endpoint) {
-    match iroh::address_lookup::MdnsAddressLookup::builder().build(endpoint.id()) {
-        Ok(mdns) => match endpoint.address_lookup() {
-            Ok(al) => {
-                al.add(mdns);
-                tracing::debug!("local (mDNS) address lookup enabled");
-            }
-            Err(e) => tracing::debug!("local discovery: address_lookup unavailable: {e}"),
-        },
+    match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(endpoint.id()) {
+        Ok(mdns) => {
+            endpoint.address_lookup().expect("endpoint open").add(mdns);
+            tracing::debug!("local (mDNS) address lookup enabled");
+        }
         Err(e) => tracing::debug!("local discovery: mDNS build failed: {e}"),
     }
 }
@@ -220,7 +329,8 @@ const LAST_DIRECT_MAX: usize = 1024;
 
 /// Record `conn`'s selected path for `remote_id` if it is a direct one.
 pub fn note_direct_path(remote_id: PublicKey, conn: &Connection) {
-    let Some(path) = conn.to_info().selected_path() else { return };
+    let paths = conn.paths();
+    let Some(path) = paths.iter().find(|p| p.is_selected()) else { return };
     if let TransportAddr::Ip(addr) = path.remote_addr() {
         remember_direct(remote_id, *addr);
     }
@@ -282,8 +392,8 @@ mod tests {
 
     #[test]
     fn a_dial_remembers_the_last_direct_path_per_host() {
-        let a = SecretKey::generate(&mut rand::rng()).public();
-        let b = SecretKey::generate(&mut rand::rng()).public();
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
         assert_eq!(last_direct_addr(&a), None);
         let addr: SocketAddr = "172.22.0.2:47868".parse().unwrap();
         remember_direct(a, addr);
@@ -313,8 +423,8 @@ mod tests {
     fn addr_filter_drops_only_overlay_ips() {
         let ip = |s: &str| TransportAddr::Ip(format!("{s}:51820").parse().unwrap());
         let relay = TransportAddr::Relay("https://relay.example".parse().unwrap());
-        let input: BTreeSet<TransportAddr> =
-            [relay.clone(), ip("100.93.75.76"), ip("136.38.27.175"), ip("192.168.1.10")].into_iter().collect();
+        let input: Vec<TransportAddr> =
+            vec![relay.clone(), ip("100.93.75.76"), ip("136.38.27.175"), ip("192.168.1.10")];
         let kept = overlay_addr_filter().apply(&input);
         assert!(kept.contains(&relay));
         assert!(kept.contains(&ip("136.38.27.175")));
@@ -324,7 +434,7 @@ mod tests {
 
     #[test]
     fn derived_keys_are_stable_and_domain_separated() {
-        let k = SecretKey::generate(&mut rand::rng());
+        let k = SecretKey::generate();
         assert_eq!(derive_secret_key(&k, b"a").public(), derive_secret_key(&k, b"a").public());
         assert_ne!(derive_secret_key(&k, b"a").public(), derive_secret_key(&k, b"b").public());
         assert_ne!(derive_secret_key(&k, b"a").public(), k.public());
@@ -338,7 +448,7 @@ mod tests {
         };
         let opts = EndpointOptions { relays: Relays::Disabled, local_discovery: false, port: Some(port), ..Default::default() };
         for _ in 0..2 {
-            let ep = bind(SecretKey::generate(&mut rand::rng()), &opts).await.unwrap();
+            let ep = bind(SecretKey::generate(), &opts).await.unwrap();
             assert!(ep.bound_sockets().iter().any(|a| a.port() == port), "{:?}", ep.bound_sockets());
             ep.close().await;
         }
@@ -354,8 +464,8 @@ mod tests {
             local_discovery: false,
             ..Default::default()
         };
-        let server = bind(SecretKey::generate(&mut rand::rng()), &opts).await.unwrap();
-        let client = bind(SecretKey::generate(&mut rand::rng()), &EndpointOptions { alpns: vec![], ..opts })
+        let server = bind(SecretKey::generate(), &opts).await.unwrap();
+        let client = bind(SecretKey::generate(), &EndpointOptions { alpns: vec![], ..opts })
             .await
             .unwrap();
         let server_addr = server.addr();
@@ -381,17 +491,14 @@ mod tests {
 
     /// The key-exchange group each end of a fresh connection negotiated, with
     /// `server_provider` accepting and `client_provider` dialing.
-    async fn negotiated_groups(
+    async fn try_negotiated_groups(
         server_provider: Arc<rustls::crypto::CryptoProvider>,
         client_provider: Arc<rustls::crypto::CryptoProvider>,
-    ) -> (rustls::NamedGroup, rustls::NamedGroup) {
+    ) -> Result<(rustls::NamedGroup, rustls::NamedGroup)> {
         const ALPN: &[u8] = b"hop-net-kex/1";
         fn group(conn: &Connection) -> rustls::NamedGroup {
-            conn.handshake_data()
-                .unwrap()
-                .downcast::<noq_proto::crypto::rustls::HandshakeData>()
-                .unwrap()
-                .negotiated_key_exchange_group
+            conn.negotiated_key_exchange_group()
+                .expect("completed TLS 1.3 handshake must expose KEX group")
         }
         let opts = |alpns: Vec<Vec<u8>>, crypto_provider| EndpointOptions {
             relays: Relays::Disabled,
@@ -400,42 +507,67 @@ mod tests {
             local_discovery: false,
             port: None,
             crypto_provider,
+            min_relay_protocol_version: RelayProtocolVersion::V3,
         };
-        let server = bind(SecretKey::generate(&mut rand::rng()), &opts(vec![ALPN.to_vec()], server_provider))
+        let server = bind(SecretKey::generate(), &opts(vec![ALPN.to_vec()], server_provider))
             .await
             .unwrap();
-        let client = bind(SecretKey::generate(&mut rand::rng()), &opts(vec![], client_provider)).await.unwrap();
+        let client = bind(SecretKey::generate(), &opts(vec![], client_provider)).await.unwrap();
         let server_addr = server.addr();
         let accept = tokio::spawn(async move {
-            let conn = server.accept().await.unwrap().await.unwrap();
+            let incoming = server.accept().await.ok_or_else(|| anyhow::anyhow!("no incoming"))?;
+            let conn = incoming.await?;
             let g = group(&conn);
             conn.closed().await;
-            g
+            Ok::<_, anyhow::Error>(g)
         });
-        let conn = tokio::time::timeout(Duration::from_secs(10), client.connect(server_addr, ALPN))
+        let conn = tokio::time::timeout(Duration::from_secs(5), client.connect(server_addr, ALPN))
             .await
-            .unwrap()
-            .unwrap();
+            .map_err(|_| anyhow::anyhow!("handshake timeout"))??;
         let client_group = group(&conn);
         conn.close(0u32.into(), b"done");
-        (client_group, accept.await.unwrap())
+        let server_group = accept.await??;
+        Ok((client_group, server_group))
     }
 
+    #[allow(deprecated)]
     fn classic() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        let mut p = rustls::crypto::ring::default_provider();
+        p.kx_groups.retain(|g| g.name() == rustls::NamedGroup::X25519);
+        Arc::new(p)
     }
 
     #[tokio::test]
     async fn default_endpoints_negotiate_hybrid_post_quantum_kex() {
         let pq = EndpointOptions::default().crypto_provider;
         let both = (rustls::NamedGroup::X25519MLKEM768, rustls::NamedGroup::X25519MLKEM768);
-        assert_eq!(negotiated_groups(pq.clone(), pq).await, both);
+        assert_eq!(try_negotiated_groups(pq.clone(), pq).await.unwrap(), both);
     }
 
     #[tokio::test]
-    async fn default_endpoint_falls_back_to_x25519_with_a_classic_peer() {
+    async fn pq_required_rejects_classical_x25519_downgrade_both_directions() {
+        assert!(
+            try_negotiated_groups(pq_only_crypto_provider(), classic()).await.is_err(),
+            "pq_required server must reject classical X25519-only client"
+        );
+        assert!(
+            try_negotiated_groups(classic(), pq_only_crypto_provider()).await.is_err(),
+            "pq_required client must reject classical X25519-only server"
+        );
+    }
+
+    #[tokio::test]
+    async fn pq_prefer_migration_mode_falls_back_to_x25519_with_a_classic_peer() {
         let classical = (rustls::NamedGroup::X25519, rustls::NamedGroup::X25519);
-        assert_eq!(negotiated_groups(classic(), pq_crypto_provider()).await, classical, "classic acceptor");
-        assert_eq!(negotiated_groups(pq_crypto_provider(), classic()).await, classical, "classic dialer");
+        assert_eq!(
+            try_negotiated_groups(classic(), pq_crypto_provider()).await.unwrap(),
+            classical,
+            "classic acceptor"
+        );
+        assert_eq!(
+            try_negotiated_groups(pq_crypto_provider(), classic()).await.unwrap(),
+            classical,
+            "classic dialer"
+        );
     }
 }

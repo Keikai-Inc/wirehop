@@ -1,4 +1,5 @@
-use std::{fmt, net::SocketAddr};
+use alloc::vec::Vec;
+use core::{fmt, net::SocketAddr};
 
 use bytes::{Buf, BufMut, BytesMut};
 
@@ -48,10 +49,17 @@ impl EndpointEvent {
     pub fn is_drained(&self) -> bool {
         self.0 == EndpointEventInner::Drained
     }
+
+    /// Whether this is the event is the event indicating the start of the draining period.
+    pub fn is_draining(&self) -> bool {
+        self.0 == EndpointEventInner::Draining
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EndpointEventInner {
+    /// The connection started draining
+    Draining,
     /// The connection has been drained
     Drained,
     /// The connection has a new active reset token
@@ -65,7 +73,14 @@ pub(crate) enum EndpointEventInner {
     /// This is like `ResetToken` above, but without replacing the `ResetToken` with a new
     /// one. See `ConnectionIndex::connection_reset_tokens`.
     RetireResetToken(PathId),
-    /// The connection needs connection identifiers
+    /// The connection needs connection identifiers.
+    ///
+    /// The fields are:
+    /// - The path ID for which the identifiers are needed.
+    /// - The time when the identifiers were needed, not used to generate the CIDs but sent back via
+    ///   the [`ConnectionEventInner::NewIdentifiers`] so the connection can track the lifetime of
+    ///   when it needs to be rotated.  should be rotated.
+    /// - The number of CIDs needed.
     NeedIdentifiers(PathId, Instant, u64),
     /// Retire a locally issued CID
     ///
@@ -132,14 +147,14 @@ impl ConnectionId {
     }
 }
 
-impl ::std::ops::Deref for ConnectionId {
+impl ::core::ops::Deref for ConnectionId {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.bytes[0..self.len as usize]
     }
 }
 
-impl ::std::ops::DerefMut for ConnectionId {
+impl ::core::ops::DerefMut for ConnectionId {
     fn deref_mut(&mut self) -> &mut [u8] {
         &mut self.bytes[0..self.len as usize]
     }

@@ -1,5 +1,9 @@
-use std::fmt::{self, Write};
-use std::ops::Range;
+use core::{
+    cmp::Ordering,
+    fmt::{self, Write},
+    iter::Sum,
+    ops::{Add, Range, Sub},
+};
 
 use tinyvec::TinyVec;
 
@@ -9,18 +13,20 @@ use tinyvec::TinyVec;
 /// a range.
 ///
 /// The array-based RangeSet provides 2 benefits:
-/// - There exists an inline representation, which avoids the need of heap
-///   allocating ACK ranges for SentFrames for small ranges.
-/// - Iterating over ranges should usually be faster since there is only
-///   a single cache-friendly contiguous range.
+/// - There exists an inline representation, which avoids the need of heap allocating ACK ranges for
+///   SentFrames for small ranges.
+/// - Iterating over ranges should usually be faster since there is only a single cache-friendly
+///   contiguous range.
 ///
 /// `ArrayRangeSet` is especially useful for tracking ACK ranges where the amount
 /// of ranges is usually very low (since ACK numbers are in consecutive fashion
 /// unless reordering or packet loss occur).
 #[derive(Default, PartialEq, Eq)]
-pub(crate) struct ArrayRangeSet(TinyVec<[Range<u64>; ARRAY_RANGE_SET_INLINE_CAPACITY]>);
+pub(crate) struct ArrayRangeSet<const N: usize = ARRAY_RANGE_SET_INLINE_CAPACITY, T: Default = u64>(
+    TinyVec<[Range<T>; N]>,
+);
 
-impl fmt::Debug for ArrayRangeSet {
+impl<const N: usize, T: fmt::Debug + Default> fmt::Debug for ArrayRangeSet<N, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_char('[')?;
         let mut first = true;
@@ -39,9 +45,9 @@ impl fmt::Debug for ArrayRangeSet {
 /// The capacity of elements directly stored in [`ArrayRangeSet`]
 ///
 /// An inline capacity of 2 is chosen to keep `SentFrame` below 128 bytes.
-const ARRAY_RANGE_SET_INLINE_CAPACITY: usize = 2;
+pub(crate) const ARRAY_RANGE_SET_INLINE_CAPACITY: usize = 2;
 
-impl Clone for ArrayRangeSet {
+impl<const N: usize> Clone for ArrayRangeSet<N> {
     fn clone(&self) -> Self {
         // tinyvec keeps the heap representation after clones.
         // We rather prefer the inline representation for clones if possible,
@@ -56,37 +62,50 @@ impl Clone for ArrayRangeSet {
     }
 }
 
-impl ArrayRangeSet {
+impl<const N: usize, T> ArrayRangeSet<N, T>
+where
+    T: Default
+        + Clone
+        + Copy
+        + PartialOrd
+        + Ord
+        + From<u32>
+        + Add<T, Output = T>
+        + Sub<T, Output = T>
+        + Sum,
+{
     pub(crate) fn new() -> Self {
         Default::default()
     }
 
-    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = Range<u64>> + '_ {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = Range<T>> + '_ {
         self.0.iter().cloned()
     }
 
-    pub(crate) fn elts(&self) -> impl Iterator<Item = u64> + '_ {
-        self.iter().flatten()
-    }
-
-    pub(crate) fn len(&self) -> usize {
+    pub(crate) fn range_count(&self) -> usize {
         self.0.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn contains(&self, x: u64) -> bool {
-        for range in self.0.iter() {
-            if range.start > x {
-                // We only get here if there was no prior range that contained x
-                return false;
-            } else if range.contains(&x) {
-                return true;
-            }
-        }
-        false
+    pub(crate) fn elts_count(&self) -> T {
+        self.0.iter().map(|r| r.end - r.start).sum()
     }
 
-    pub(crate) fn iter_range(&self, range: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+    pub(crate) fn contains(&self, x: T) -> bool {
+        self.0
+            .binary_search_by(|range| {
+                if range.end <= x {
+                    Ordering::Less
+                } else if x < range.start {
+                    Ordering::Greater
+                } else {
+                    // range.start <= x < range.end
+                    Ordering::Equal
+                }
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn iter_range(&self, range: Range<T>) -> impl Iterator<Item = Range<T>> + '_ {
         self.iter().filter_map(move |r| {
             if r.end > range.start && r.start < range.end {
                 Some(r.start.max(range.start)..r.end.min(range.end))
@@ -96,11 +115,11 @@ impl ArrayRangeSet {
         })
     }
 
-    pub(crate) fn insert_one(&mut self, x: u64) -> bool {
-        self.insert(x..x + 1)
+    pub(crate) fn insert_one(&mut self, x: T) -> bool {
+        self.insert(x..x + T::from(1u32))
     }
 
-    pub(crate) fn insert(&mut self, x: Range<u64>) -> bool {
+    pub(crate) fn insert(&mut self, x: Range<T>) -> bool {
         let mut result = false;
 
         if x.is_empty() {
@@ -108,61 +127,62 @@ impl ArrayRangeSet {
             return false;
         }
 
-        let mut idx = 0;
-        while idx != self.0.len() {
-            let range = &mut self.0[idx];
+        // Find the first range that might interact with `x`.
+        // Unlike removal, we use a strict comparison so that ranges
+        // adjacent to `x` are included in the right-hand partition and can be merged.
+        let idx = self.0.partition_point(|r| r.end < x.start);
 
-            if range.start > x.end {
-                // The range is fully before this range and therefore not extensible.
-                // Add a new range to the left
-                self.0.insert(idx, x);
-                return true;
-            } else if range.start > x.start {
-                // The new range starts before this range but overlaps.
-                // Extend the current range to the left
-                // Note that we don't have to merge a potential left range, since
-                // this case would have been captured by merging the right range
-                // in the previous loop iteration
-                result = true;
-                range.start = x.start;
-            }
-
-            // At this point we have handled all parts of the new range which
-            // are in front of the current range. Now we handle everything from
-            // the start of the current range
-
-            if x.end <= range.end {
-                // Fully contained
-                return result;
-            } else if x.start <= range.end {
-                // Extend the current range to the end of the new range.
-                // Since it's not contained it must be bigger
-                range.end = x.end;
-
-                // Merge all follow-up ranges which overlap
-                while idx != self.0.len() - 1 {
-                    let curr = self.0[idx].clone();
-                    let next = self.0[idx + 1].clone();
-                    if curr.end >= next.start {
-                        self.0[idx].end = next.end.max(curr.end);
-                        self.0.remove(idx + 1);
-                    } else {
-                        break;
-                    }
-                }
-
-                return true;
-            }
-
-            idx += 1;
+        if idx == self.0.len() {
+            self.0.push(x);
+            return true;
         }
 
-        // Insert a range at the end
-        self.0.push(x);
+        let range = &mut self.0[idx];
+
+        if x.end < range.start {
+            // The range is fully before this range and therefore not extensible.
+            // Add a new range to the left
+            self.0.insert(idx, x);
+            return true;
+        } else if range.start > x.start {
+            // The new range starts before this range but overlaps.
+            // Extend the current range to the left
+            // Note that we don't have to merge a potential left range, since
+            // this case would have been captured by merging the right range
+            // in the previous loop iteration
+            result = true;
+            range.start = x.start;
+        }
+
+        // At this point we have handled all parts of the new range which
+        // are in front of the current range. Now we handle everything from
+        // the start of the current range
+
+        if x.end <= range.end {
+            // Fully contained
+            return result;
+        }
+
+        // Extend the current range to the end of the new range.
+        // Since it's not contained it must be bigger
+        range.end = x.end;
+
+        // Merge all follow-up ranges which overlap
+        while idx != self.0.len() - 1 {
+            let curr = self.0[idx].clone();
+            let next = self.0[idx + 1].clone();
+            if curr.end >= next.start {
+                self.0[idx].end = next.end.max(curr.end);
+                self.0.remove(idx + 1);
+            } else {
+                break;
+            }
+        }
+
         true
     }
 
-    pub(crate) fn remove(&mut self, x: Range<u64>) -> bool {
+    pub(crate) fn remove(&mut self, x: Range<T>) -> bool {
         let mut result = false;
 
         if x.is_empty() {
@@ -170,17 +190,17 @@ impl ArrayRangeSet {
             return false;
         }
 
-        let mut idx = 0;
-        while idx != self.0.len() && x.start != x.end {
+        // Find the first range that might overlap with `x`.
+        // Unlike insertion, we use an inclusive comparison since removal does not
+        // affect the adjacent range on the left.
+        let mut idx = self.0.partition_point(|r| r.end <= x.start);
+
+        while idx != self.0.len() {
             let range = self.0[idx].clone();
 
             if x.end <= range.start {
-                // The range is fully before this range
-                return result;
-            } else if x.start >= range.end {
-                // The range is fully after this range
-                idx += 1;
-                continue;
+                // The range is not in the set
+                break;
             }
 
             // The range overlaps with this range
@@ -188,6 +208,7 @@ impl ArrayRangeSet {
 
             let left = range.start..x.start;
             let right = x.end..range.end;
+
             if left.is_empty() && right.is_empty() {
                 self.0.remove(idx);
             } else if left.is_empty() {
@@ -210,7 +231,7 @@ impl ArrayRangeSet {
         self.0.is_empty()
     }
 
-    pub(crate) fn pop_min(&mut self) -> Option<Range<u64>> {
+    pub(crate) fn pop_min(&mut self) -> Option<Range<T>> {
         if !self.0.is_empty() {
             Some(self.0.remove(0))
         } else {
@@ -218,12 +239,24 @@ impl ArrayRangeSet {
         }
     }
 
-    pub(crate) fn min(&self) -> Option<u64> {
+    pub(crate) fn min(&self) -> Option<T> {
         self.iter().next().map(|x| x.start)
     }
 
-    pub(crate) fn max(&self) -> Option<u64> {
-        self.iter().next_back().map(|x| x.end - 1)
+    pub(crate) fn max(&self) -> Option<T> {
+        self.iter().next_back().map(|x| x.end - T::from(1))
+    }
+}
+
+/// Functions which need `Range<T>` to impl IntoIterator for u64.
+///
+/// `Range<T>` only implements [`IntoIterator`] for types implementing `std::iter::Step`,
+/// but that trait is unstable. We can work around this by duplicating these functions for
+/// [`u32`] and [`u64`]. Only we don't currently use the u32 version so it is u64-only for
+/// now.
+impl<const N: usize> ArrayRangeSet<N, u64> {
+    pub(crate) fn elts(&self) -> impl Iterator<Item = u64> + '_ {
+        self.iter().flatten()
     }
 }
 
@@ -236,7 +269,7 @@ impl proptest::arbitrary::Arbitrary for ArrayRangeSet {
         use proptest::prelude::*;
         // Generate 1-8 ranges. Each range is defined by a gap from the previous and a size.
         // We use small values to keep encoding reasonable.
-        prop::collection::vec((1u64..100, 1u64..50), 0..8)
+        prop::collection::vec((1u64..100, 1u64..50), 1..8)
             .prop_map(|gaps_and_sizes| {
                 let mut ranges = Self::new();
                 let mut pos = 0u64;

@@ -1,10 +1,12 @@
 #[cfg(feature = "qlog")]
+use alloc::borrow::ToOwned;
+#[cfg(feature = "qlog")]
 use std::path::Path;
-use std::{
+use alloc::sync::Arc;
+use core::{
     fmt,
     net::SocketAddr,
     num::{NonZeroU8, NonZeroU32},
-    sync::Arc,
 };
 
 use crate::{
@@ -13,22 +15,6 @@ use crate::{
 };
 #[cfg(feature = "qlog")]
 use crate::{QlogFactory, QlogFileFactory};
-
-/// When multipath is required and has not been explicitly enabled, this value will be used for
-/// [`TransportConfig::max_concurrent_multipath_paths`].
-const DEFAULT_CONCURRENT_MULTIPATH_PATHS_WHEN_ENABLED_: NonZeroU32 = {
-    match NonZeroU32::new(12) {
-        Some(v) => v,
-        None => panic!("to enable multipath this must be positive, which clearly it is"),
-    }
-};
-
-/// When multipath is required and has not been explicitly enabled, this value will be used for
-///
-/// [`TransportConfig::max_concurrent_multipath_paths`].
-#[cfg(doc)]
-pub const DEFAULT_CONCURRENT_MULTIPATH_PATHS_WHEN_ENABLED: NonZeroU32 =
-    DEFAULT_CONCURRENT_MULTIPATH_PATHS_WHEN_ENABLED_;
 
 /// Parameters governing the core QUIC state machine
 ///
@@ -60,6 +46,7 @@ pub struct TransportConfig {
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
     pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
+    pub(crate) max_outgoing_bytes_per_second: Option<u64>,
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
@@ -69,6 +56,8 @@ pub struct TransportConfig {
     pub(crate) datagram_send_buffer_size: usize,
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
+    #[cfg(test)]
+    pub(crate) initial_key_phase_size: Option<u64>,
 
     pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
 
@@ -82,6 +71,7 @@ pub struct TransportConfig {
     pub(crate) default_path_keep_alive_interval: Option<Duration>,
 
     pub(crate) max_remote_nat_traversal_addresses: Option<NonZeroU8>,
+    pub(crate) server_handshake_migration: bool,
 
     #[cfg(feature = "qlog")]
     pub(crate) qlog_factory: Option<Arc<dyn QlogFactory>>,
@@ -167,18 +157,22 @@ impl TransportConfig {
         self
     }
 
-    /// Whether to implement fair queuing for send streams having the same priority.
+    /// Sets the default incremental flag for send streams.
     ///
-    /// When enabled, connections schedule data from outgoing streams having the same priority in a
-    /// round-robin fashion. When disabled, streams are scheduled in the order they are written to.
+    /// With the default incremental value of `true`, streams take turns in round-robin order.
+    /// Passing `false` is equivalent to setting `incremental = false` on every stream while leaving
+    /// all streams in the same priority group. The scheduler favors lower stream IDs in that case.
     ///
-    /// Note that this only affects streams with the same priority. Higher priority streams always
-    /// take precedence over lower priority streams.
+    /// [`SendStream::set_priority`] assigns a stream to a priority group. Streams have priority 0
+    /// by default. Higher-priority streams are scheduled first. [`SendStream::set_incremental`]
+    /// overrides the default for one stream. Within a group, non-incremental streams are scheduled
+    /// before incremental streams, and incremental streams take turns.
     ///
-    /// Disabling fairness can reduce fragmentation and protocol overhead for workloads that use
-    /// many small streams.
-    pub fn send_fairness(&mut self, value: bool) -> &mut Self {
-        self.send_fairness = value;
+    /// [`SendStream::set_priority`]: crate::SendStream::set_priority
+    /// [`SendStream::set_incremental`]: crate::SendStream::set_incremental
+    #[deprecated(note = "use SendStream::set_incremental and SendStream::set_priority instead")]
+    pub fn send_fairness(&mut self, default_incremental: bool) -> &mut Self {
+        self.send_fairness = default_incremental;
         self
     }
 
@@ -272,7 +266,16 @@ impl TransportConfig {
         self
     }
 
-    /// Number of consecutive PTOs after which network is considered to be experiencing persistent congestion.
+    /// Configures an outbound rate limit (in bytes per second) for each connection.
+    ///
+    /// Defaults to `None`, which disables rate limiting.
+    pub fn max_outgoing_bytes_per_second(&mut self, value: Option<u64>) -> &mut Self {
+        self.max_outgoing_bytes_per_second = value;
+        self
+    }
+
+    /// Number of consecutive PTOs after which network is considered to be experiencing persistent
+    /// congestion.
     pub fn persistent_congestion_threshold(&mut self, value: u32) -> &mut Self {
         self.persistent_congestion_threshold = value;
         self
@@ -282,9 +285,9 @@ impl TransportConfig {
     ///
     /// Keep-alive packets prevent an inactive but otherwise healthy connection from timing out.
     ///
-    /// `None` to disable, which is the default. Only one side of any given connection needs keep-alive
-    /// enabled for the connection to be preserved. Must be set lower than the idle_timeout of both
-    /// peers to be effective.
+    /// `None` to disable, which is the default. Only one side of any given connection needs
+    /// keep-alive enabled for the connection to be preserved. Must be set lower than the
+    /// idle_timeout of both peers to be effective.
     pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
         self.keep_alive_interval = value;
         self
@@ -311,6 +314,8 @@ impl TransportConfig {
     /// The peer is forbidden to send single datagrams larger than this size. If the aggregate size
     /// of all datagrams that have been received from the peer but not consumed by the application
     /// exceeds this value, old datagrams are dropped until it is no longer exceeded.
+    ///
+    /// The amount of payload data buffered may be smaller than `value` due to overhead.
     pub fn datagram_receive_buffer_size(&mut self, value: Option<usize>) -> &mut Self {
         self.datagram_receive_buffer_size = value;
         self
@@ -322,6 +327,8 @@ impl TransportConfig {
     /// than the link, or even the underlying hardware, can transmit them. This limits the amount of
     /// memory that may be consumed in that case. When the send buffer is full and a new datagram is
     /// sent, older datagrams are dropped until sufficient space is available.
+    ///
+    /// The amount of payload data buffered may be smaller than `value` due to overhead.
     pub fn datagram_send_buffer_size(&mut self, value: usize) -> &mut Self {
         self.datagram_send_buffer_size = value;
         self
@@ -334,6 +341,23 @@ impl TransportConfig {
     #[cfg(test)]
     pub(crate) fn deterministic_packet_numbers(&mut self, enabled: bool) -> &mut Self {
         self.deterministic_packet_numbers = enabled;
+        self
+    }
+
+    /// Override the size of the first 1-RTT key phase
+    ///
+    /// A fresh connection picks a short key phase at random (10..1000 packets) so that peers
+    /// which mishandle key updates fail early. That makes the first autonomous key update land
+    /// wherever the seed likes, which is a liability in tests that merely happen to run long
+    /// enough: it arms a `KeyDiscard` timer ahead of the deadline they are waiting for. Set this
+    /// to a size the test will never reach to keep the connection on its initial keys; peer
+    /// initiated and forced updates are unaffected, and the AEAD confidentiality limit still
+    /// applies.
+    ///
+    /// Defaults to `None`, i.e. the random production behavior.
+    #[cfg(test)]
+    pub(crate) fn initial_key_phase_size(&mut self, packets: Option<u64>) -> &mut Self {
+        self.initial_key_phase_size = packets;
         self
     }
 
@@ -376,7 +400,7 @@ impl TransportConfig {
     /// This will aid peers in inferring their reachable address, which in most NATd networks
     /// will not be easily available to them.
     pub fn send_observed_address_reports(&mut self, enabled: bool) -> &mut Self {
-        self.address_discovery_role.send_reports_to_peers(enabled);
+        self.address_discovery_role.send = enabled;
         self
     }
 
@@ -387,8 +411,7 @@ impl TransportConfig {
     /// reports cannot be trusted. This, however, can aid the current endpoint in inferring its
     /// reachable address, which in most NATd networks will not be easily available.
     pub fn receive_observed_address_reports(&mut self, enabled: bool) -> &mut Self {
-        self.address_discovery_role
-            .receive_reports_from_peers(enabled);
+        self.address_discovery_role.receive = enabled;
         self
     }
 
@@ -405,7 +428,7 @@ impl TransportConfig {
         self
     }
 
-    /// Sets a default per-path maximum idle timeout
+    /// Sets a default per-path maximum idle timeout.
     ///
     /// If the path is idle for this long the path will be abandoned. Bear in mind this will
     /// interact with the [`TransportConfig::max_idle_timeout`], if the last path is
@@ -413,6 +436,9 @@ impl TransportConfig {
     ///
     /// You can also change this using [`Connection::set_path_max_idle_timeout`] for
     /// existing paths.
+    ///
+    /// The idle timeout will only apply to paths of a multipath-negotiated connection. Before
+    /// multipath is negotiated, only the connection-wide max idle timeout is in effect.
     ///
     /// [`Connection::set_path_max_idle_timeout`]: crate::Connection::set_path_max_idle_timeout
     pub fn default_path_max_idle_timeout(&mut self, timeout: Option<Duration>) -> &mut Self {
@@ -455,15 +481,31 @@ impl TransportConfig {
     /// <https://www.ietf.org/archive/id/draft-seemann-quic-nat-traversal-02.html>
     ///
     /// This implementation expects the multipath extension to be enabled as well. if not yet
-    /// enabled via [`Self::max_concurrent_multipath_paths`], a default value of
-    /// [`DEFAULT_CONCURRENT_MULTIPATH_PATHS_WHEN_ENABLED`] will be used.
-    pub fn set_max_remote_nat_traversal_addresses(&mut self, max_addresses: u8) -> &mut Self {
+    /// enabled via [`Self::max_concurrent_multipath_paths`], then that setting is set to 8.
+    pub fn max_remote_nat_traversal_addresses(&mut self, max_addresses: u8) -> &mut Self {
         self.max_remote_nat_traversal_addresses = NonZeroU8::new(max_addresses);
         if max_addresses != 0 && self.max_concurrent_multipath_paths.is_none() {
-            self.max_concurrent_multipath_paths(
-                DEFAULT_CONCURRENT_MULTIPATH_PATHS_WHEN_ENABLED_.get(),
-            );
+            self.max_concurrent_multipath_paths(8);
         }
+        self
+    }
+
+    /// Sets whether the server is allowed to migrate once during the handshake.
+    ///
+    /// **Enabling this is not RFC9000 compliant.**
+    ///
+    /// Defaults to `false`.
+    ///
+    /// Enabling this allows the server to migrate once during the handshake: it can send a
+    /// response from a different address than the client's initial packet was sent to. Once
+    /// an authenticated Handshake packet is received the server can no longer migrate
+    /// during the handshake (or after the handshake if not other extension enables this).
+    ///
+    /// This can be used to duplicate the client's initial packet to multiple addresses for
+    /// the server and accept the fastest response. The server will discard all but the
+    /// first such initial, considering any remaining as duplicates.
+    pub fn server_handshake_migration(&mut self, allow_migration: bool) -> &mut Self {
+        self.server_handshake_migration = allow_migration;
         self
     }
 
@@ -552,33 +594,25 @@ impl Default for TransportConfig {
 
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
-            initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
+            initial_rtt: Duration::from_millis(333), /* per spec, intentionally distinct from
+                                                      * EXPECTED_RTT */
             initial_mtu: INITIAL_MTU,
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
             ack_frequency_config: None,
+            max_outgoing_bytes_per_second: None,
 
             persistent_congestion_threshold: 3,
             keep_alive_interval: None,
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
-            // hop: the VPN data plane tunnels TCP (e.g. VNC) over QUIC DATAGRAMs.
-            // The stock ~1 MB datagram buffers fill during a screen-update burst;
-            // a full SEND buffer then drops the OLDEST queued datagram, which
-            // manufactures a TCP sequence gap → dup-ACK → fast-retransmit → cwnd
-            // collapse → stall. hop now BACKPRESSURES on a full send buffer
-            // (send_datagram_wait) instead of oldest-dropping, and these larger
-            // ceilings give a burst room to drain before backpressure engages.
-            // 4 MB (≈4×) is a deliberate middle ground: enough to absorb VNC/bulk
-            // bursts, small enough to bound standing-queue latency (~0.3 s even at
-            // 100 Mbps) so interactive traffic doesn't bufferbloat. iroh's
-            // transport-config builder doesn't expose these, so we set the
-            // default here (it flows through TransportConfig::default()).
-            datagram_receive_buffer_size: Some(4 * 1024 * 1024),
-            datagram_send_buffer_size: 4 * 1024 * 1024,
+            datagram_receive_buffer_size: Some(STREAM_RWND as usize),
+            datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
             deterministic_packet_numbers: false,
+            #[cfg(test)]
+            initial_key_phase_size: None,
 
             congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
 
@@ -593,6 +627,7 @@ impl Default for TransportConfig {
 
             // nat traversal disabled by default
             max_remote_nat_traversal_addresses: None,
+            server_handshake_migration: false,
 
             #[cfg(feature = "qlog")]
             qlog_factory: None,
@@ -618,6 +653,7 @@ impl fmt::Debug for TransportConfig {
             mtu_discovery_config,
             pad_to_mtu,
             ack_frequency_config,
+            max_outgoing_bytes_per_second,
             persistent_congestion_threshold,
             keep_alive_interval,
             crypto_buffer_size,
@@ -626,6 +662,8 @@ impl fmt::Debug for TransportConfig {
             datagram_send_buffer_size,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
+            #[cfg(test)]
+                initial_key_phase_size: _,
             congestion_controller_factory: _,
             enable_segmentation_offload,
             address_discovery_role,
@@ -633,6 +671,7 @@ impl fmt::Debug for TransportConfig {
             default_path_max_idle_timeout,
             default_path_keep_alive_interval,
             max_remote_nat_traversal_addresses,
+            server_handshake_migration,
             #[cfg(feature = "qlog")]
             qlog_factory,
         } = self;
@@ -653,6 +692,10 @@ impl fmt::Debug for TransportConfig {
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
             .field("ack_frequency_config", ack_frequency_config)
+            .field(
+                "max_outgoing_bytes_per_second",
+                max_outgoing_bytes_per_second,
+            )
             .field(
                 "persistent_congestion_threshold",
                 persistent_congestion_threshold,
@@ -680,7 +723,8 @@ impl fmt::Debug for TransportConfig {
             .field(
                 "max_remote_nat_traversal_addresses",
                 max_remote_nat_traversal_addresses,
-            );
+            )
+            .field("server_handshake_migration", server_handshake_migration);
         #[cfg(feature = "qlog")]
         s.field("qlog_factory", &qlog_factory.is_some());
 
@@ -908,7 +952,7 @@ impl From<VarInt> for IdleTimeout {
     }
 }
 
-impl std::convert::TryFrom<Duration> for IdleTimeout {
+impl TryFrom<Duration> for IdleTimeout {
     type Error = VarIntBoundsExceeded;
 
     fn try_from(timeout: Duration) -> Result<Self, Self::Error> {

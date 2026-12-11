@@ -226,12 +226,16 @@ fi
 # --- Install binary ----------------------------------------------------------
 
 chmod +x "${TMPDIR_HOP}/hop"
+# A fresh macOS has no /usr/local/bin (often no /usr/local) until something
+# creates it, and the user can't create it there — so retry the mkdir under
+# sudo before the sudo mv, or the mv fails on a missing directory.
 mkdir -p "${INSTALL_DIR}" 2>/dev/null || true
 
 if [[ -w "${INSTALL_DIR}" ]]; then
   mv "${TMPDIR_HOP}/hop" "${INSTALL_DIR}/hop"
 else
   info "Elevated permissions required to install to ${INSTALL_DIR}"
+  [[ -d "${INSTALL_DIR}" ]] || sudo mkdir -p "${INSTALL_DIR}"
   sudo mv "${TMPDIR_HOP}/hop" "${INSTALL_DIR}/hop"
 fi
 

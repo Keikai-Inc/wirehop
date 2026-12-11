@@ -1,6 +1,34 @@
 # Security
 
-hop provides defense-in-depth through sandboxing, invite-based authentication, role-based access control, and privilege separation.
+hop provides defense-in-depth through fail-closed post-quantum cryptography (`X25519MLKEM768` KEX + `ML-DSA-65` mutual authentication + optional 256-bit Warren PSK), Relay Protocol v3 enforcement, warren netdoc validation, sandboxing, invite-based authentication, role-based access control, and privilege separation.
+
+## Post-Quantum Transport & Peer Authentication
+
+WireHop eliminates classical ECC single points of failure on both the control plane (`hop/2`..`hop/4`) and the VPN data plane (`hop/vpn/1`):
+
+| Layer | Mechanism | Default Policy | Migration Opt-In |
+|---|---|---|---|
+| **Key Exchange (`pq_kex`)** | Hybrid `X25519MLKEM768` (FIPS 203 via `aws-lc-rs`), `max_tls_tickets = 0` (fresh forward-secret KEX every connection) | `pq_required` (fails closed on classical `X25519`-only peers) | `pq_prefer` (`hop config set pq_kex pq_prefer` / `HOP_PQ_KEX=pq_prefer`) |
+| **Peer Auth (`pq_auth`)** | Mutual `Ed25519` + `ML-DSA-65` (FIPS 204) + optional 256-bit symmetric Warren PSK MAC, cryptographically bound to the live QUIC TLS 1.3 exporter secret (`export_keying_material`) | `pq_required` (rejects classical Ed25519-only peers and cross-session proof replays) | `hybrid_migrate` (`hop config set pq_auth hybrid_migrate` / `HOP_PQ_AUTH=hybrid_migrate`) |
+| **Relay Handshake** | `iroh-relay 1.7.0` Relay Protocol v3 (`iroh-relay-v3`, URL-bound challenge signatures, closing `GHSA-6c8f-xpqm-ff3v` and 6 other advisories) | `v3` (`HOP_RELAY_MIN_PROTOCOL_VERSION=v3`) | `HOP_RELAY_MIN_PROTOCOL_VERSION=v2` (temporary during rolling upgrade) |
+
+- Every node persists its `ML-DSA-65` identity in `identity_pq.json` (mode `0600`) alongside `identity.json`.
+- Peer `ml_dsa_pub` keys are pinned in `peers.json`, `known_hosts.json`, invite tokens (`host_ml_dsa_pub`), and warren netdocs.
+- Negotiated KEX group (`X25519MLKEM768`) and PQ auth status (`ML-DSA-65` / `ML-DSA-65 + PSK`) are surfaced in `hop status`, `hop peers`, `hop doctor`, and the per-node audit log.
+- See [../technical/pq-and-iroh-1.6-rollout.md](../technical/pq-and-iroh-1.6-rollout.md) for the zero-downtime fleet migration runbook.
+
+### Reproducible Machine Onboarding (`hop fleet onboard` / `hop onboard`)
+
+Provision a new macOS or Linux machine from a declarative TOML profile strictly over PQ-authenticated `hop exec` and `hop cp`:
+
+```bash
+hop fleet onboard my-mac --profile ./dev-workstation.toml
+hop onboard my-mac --profile ./dev-workstation.toml --dry-run --json
+```
+
+Refuses weakened PQ posture by default (override with `--allow-classical-migrate` during migration), validates all package/repo/path fields against injection and traversal, skips already-satisfied steps idempotently, scrubs secrets from all outputs, pins the host's `ML-DSA-65` identity, and runs remote `hop doctor --json`.
+
+---
 
 ## Sandbox System
 
@@ -105,6 +133,7 @@ hop uses one-time invite tokens for initial authentication. An invite encodes th
 | `relay_url` | string? | Relay URL hint |
 | `tier` | InviteTier | `client`, `warren-only`, `node`, or `admin` |
 | `host_name` | string? | Only when the operator passed `--name` (a label, not a capability) |
+| `host_ml_dsa_pub` | string? | Host's pinned FIPS 204 `ML-DSA-65` public key (base64url), verified before sending the invite secret |
 
 That is the whole token. The Unix username, role and sandbox policy stay in
 the host's pending-invite store; the warren ticket and founder trust anchor

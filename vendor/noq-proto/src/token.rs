@@ -1,10 +1,11 @@
-use std::{
+use alloc::{vec, vec::Vec};
+use core::{
     fmt,
     net::{IpAddr, SocketAddr},
 };
 
 use bytes::{Buf, BufMut, Bytes};
-use rand::Rng;
+use rand::{CryptoRng, RngExt};
 
 use crate::{
     Duration, RESET_TOKEN_SIZE, ServerConfig, SystemTime, UNIX_EPOCH,
@@ -37,8 +38,8 @@ pub trait TokenLog: Send + Sync {
     /// Parameters:
     /// - `nonce`: A server-generated random unique value for the token.
     /// - `issued`: The time the server issued the token.
-    /// - `lifetime`: The expiration time of address validation tokens sent via NEW_TOKEN frames,
-    ///   as configured by [`ServerValidationTokenConfig::lifetime`][1].
+    /// - `lifetime`: The expiration time of address validation tokens sent via NEW_TOKEN frames, as
+    ///   configured by [`ServerValidationTokenConfig::lifetime`][1].
     ///
     /// [1]: crate::ValidationTokenConfig::lifetime
     ///
@@ -204,7 +205,7 @@ pub(crate) struct Token {
 
 impl Token {
     /// Construct with newly sampled randomness
-    pub(crate) fn new(payload: TokenPayload, rng: &mut impl Rng) -> Self {
+    pub(crate) fn new(payload: TokenPayload, rng: &mut impl CryptoRng) -> Self {
         Self {
             nonce: rng.random(),
             payload,
@@ -385,7 +386,7 @@ impl From<[u8; RESET_TOKEN_SIZE]> for ResetToken {
     }
 }
 
-impl std::ops::Deref for ResetToken {
+impl core::ops::Deref for ResetToken {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.0
@@ -403,10 +404,11 @@ impl fmt::Display for ResetToken {
 
 #[cfg(all(test, any(feature = "aws-lc-rs", feature = "ring")))]
 mod test {
+    use rand::Rng;
+
     use crate::crypto::ring_like::RetryTokenKey;
 
     use super::*;
-    use rand::prelude::*;
 
     fn token_round_trip(payload: TokenPayload) -> TokenPayload {
         let rng = &mut rand::rng();
@@ -424,7 +426,7 @@ mod test {
         use crate::cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator};
         use crate::{Duration, UNIX_EPOCH};
 
-        use std::net::Ipv6Addr;
+        use core::net::Ipv6Addr;
 
         let address_1 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433);
         let orig_dst_cid_1 = RandomConnectionIdGenerator::new(MAX_CID_SIZE).generate_cid();
@@ -452,7 +454,7 @@ mod test {
     fn validation_token_sanity() {
         use crate::{Duration, UNIX_EPOCH};
 
-        use std::net::Ipv6Addr;
+        use core::net::Ipv6Addr;
 
         let ip_1 = Ipv6Addr::LOCALHOST.into();
         let issued_1 = UNIX_EPOCH + Duration::from_secs(42); // Fractional seconds would be lost

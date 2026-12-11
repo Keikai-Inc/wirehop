@@ -23,7 +23,7 @@ fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, marker: u8) -> Vec<u8> {
 }
 
 async fn endpoint(secret: Option<iroh::SecretKey>) -> Endpoint {
-    let mut b = iroh::endpoint::Builder::empty()
+    let mut b = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .bind_addr("127.0.0.1:0")
         .unwrap();
     if let Some(s) = secret {
@@ -379,11 +379,8 @@ fn overlay_addresses_are_never_advertised_paths() {
         vec!["100.64.0.9:5000".parse().unwrap()]
     );
     // hop_net::bind installs the filter that keeps a node's own vIP out.
-    let filtered = hop_net::overlay_addr_filter().apply(
-        &[iroh::TransportAddr::Ip("100.64.0.9:5000".parse().unwrap())]
-            .into_iter()
-            .collect(),
-    );
+    let addrs = vec![iroh::TransportAddr::Ip("100.64.0.9:5000".parse().unwrap())];
+    let filtered = hop_net::overlay_addr_filter().apply(&addrs);
     assert!(filtered.is_empty());
 }
 

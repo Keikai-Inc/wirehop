@@ -1,10 +1,6 @@
-use std::{
-    collections::{VecDeque, hash_map},
-    convert::TryFrom,
-    mem,
-};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use core::{convert::TryFrom, mem};
 
-use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
 use super::{
@@ -12,9 +8,10 @@ use super::{
     StreamHalf,
 };
 use crate::{
-    Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
-    connection::{PacketBuilder, stats::FrameStats},
+    Dir, FxHashMap, MAX_STREAM_COUNT, PathId, Side, StreamId, TransportError, VarInt,
+    connection::{PacketBuilder, paths::PathIdKey, stats::FrameStats},
     frame::{self, FrameStruct},
+    hash_map,
     transport_parameters::TransportParameters,
 };
 
@@ -74,22 +71,24 @@ pub struct StreamsState {
     /// Maximum number of locally-initiated streams that may be opened over the lifetime of the
     /// connection so far, per direction
     pub(super) max: [u64; 2],
-    /// Maximum number of remotely-initiated streams that may be opened over the lifetime of the
-    /// connection so far, per direction
+    /// Maximum number of remotely-initiated streams that may be opened.
+    ///
+    /// This is over the lifetime of the connection so far, per direction.
     pub(super) max_remote: [u64; 2],
     /// Value of `max_remote` most recently transmitted to the peer in a `MAX_STREAMS` frame
     sent_max_remote: [u64; 2],
-    /// Number of streams that we've given the peer permission to open and which aren't fully closed
+    /// Number of streams the peer may open and which aren't fully closed.
     pub(super) allocated_remote_count: [u64; 2],
-    /// Size of the desired stream flow control window. May be smaller than `allocated_remote_count`
-    /// due to `set_max_concurrent` calls.
+    /// Size of the desired stream flow control window. May be smaller than
+    /// `allocated_remote_count` due to `set_max_concurrent` calls.
     max_concurrent_remote_count: [u64; 2],
     /// Whether `max_concurrent_remote_count` has ever changed
     flow_control_adjusted: bool,
     /// Lowest remotely-initiated stream index that haven't actually been opened by the peer
     pub(super) next_remote: [u64; 2],
-    /// Whether the remote endpoint has opened any streams the application doesn't know about yet,
-    /// per directionality
+    /// Whether the remote opened streams which are not yet reported to the application.
+    ///
+    /// Per directionality.
     opened: [bool; 2],
     // Next to report to the application, once opened
     pub(super) next_reported_remote: [u64; 2],
@@ -135,6 +134,17 @@ pub struct StreamsState {
 
     /// The shrink to be applied to local_max_data when receive_window is shrunk
     receive_window_shrink_debt: u64,
+    /// Whether the locally-initiated stream limit has been hit, per direction
+    pub(super) streams_blocked: [bool; 2],
+
+    /// Whether streams are interleaved by default.
+    /// [`TransportConfig::send_fairness`] sets this default. [`SendStream::set_incremental`]
+    /// overrides it for an individual stream and describes how interleaving works within a
+    /// priority group.
+    ///
+    /// [`TransportConfig::send_fairness`]: crate::TransportConfig::send_fairness
+    /// [`SendStream::set_incremental`]: crate::SendStream::set_incremental
+    pub(super) default_incremental: bool,
 }
 
 impl StreamsState {
@@ -146,8 +156,9 @@ impl StreamsState {
         send_window: u64,
         receive_window: VarInt,
         stream_receive_window: VarInt,
+        default_incremental: bool,
     ) -> Self {
-        let mut this = Self {
+        Self {
             side,
             send: FxHashMap::default(),
             recv: FxHashMap::default(),
@@ -179,15 +190,9 @@ impl StreamsState {
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
-        };
-
-        for dir in Dir::iter() {
-            for i in 0..this.max_remote[dir as usize] {
-                this.insert(true, StreamId::new(!side, dir, i));
-            }
+            streams_blocked: [false, false],
+            default_incremental,
         }
-
-        this
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -197,9 +202,11 @@ impl StreamsState {
         self.max[Dir::Bi as usize] = params.initial_max_streams_bidi.into();
         self.max[Dir::Uni as usize] = params.initial_max_streams_uni.into();
         self.received_max_data(params.initial_max_data);
-        for i in 0..self.max_remote[Dir::Bi as usize] {
-            let id = StreamId::new(!self.side, Dir::Bi, i);
-            if let Some(s) = self.send.get_mut(&id).and_then(|s| s.as_mut()) {
+        for (&id, slot) in self.send.iter_mut() {
+            if id.initiator() != self.side
+                && id.dir() == Dir::Bi
+                && let Some(s) = slot.as_mut()
+            {
                 s.max_data = params.initial_max_stream_data_bidi_local.into();
             }
         }
@@ -210,10 +217,6 @@ impl StreamsState {
     fn ensure_remote_streams(&mut self, dir: Dir) {
         let new_count = self.max_concurrent_remote_count[dir as usize]
             .saturating_sub(self.allocated_remote_count[dir as usize]);
-        for i in 0..new_count {
-            let id = StreamId::new(!self.side, dir, self.max_remote[dir as usize] + i);
-            self.insert(true, id);
-        }
         self.allocated_remote_count[dir as usize] += new_count;
         self.max_remote[dir as usize] += new_count;
     }
@@ -258,16 +261,16 @@ impl StreamsState {
             debug!("received illegal STREAM frame");
         })?;
 
-        let rs = match self
+        // Create state for this stream if the remote peer created it.
+        let newly_created = self.ensure_remote(id);
+
+        let Some(rs) = self
             .recv
             .get_mut(&id)
             .map(get_or_insert_recv(self.stream_receive_window))
-        {
-            Some(rs) => rs,
-            None => {
-                trace!("dropping frame for closed stream");
-                return Ok(ShouldTransmit(false));
-            }
+        else {
+            trace!("dropping frame for closed stream");
+            return Ok(ShouldTransmit(false));
         };
 
         if !rs.is_receiving() {
@@ -280,9 +283,16 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
-            self.on_stream_frame(true, id);
+            // Newly opened streams are inherently readable; the app discovers them via
+            // `StreamEvent::Opened` and a separate `Readable` would be redundant.
+            if !newly_created {
+                self.events.push_back(StreamEvent::Readable { id });
+            }
             return Ok(ShouldTransmit(false));
         }
+
+        // We don't buffer data on stopped streams, so issue flow control credit immediately
+        let credit = rs.take_unread_credit();
 
         // Stopped streams become closed instantly on FIN, so check whether we need to clean up
         if closed {
@@ -290,8 +300,7 @@ impl StreamsState {
             self.stream_recv_freed(id, rs);
         }
 
-        // We don't buffer data on stopped streams, so issue flow control credit immediately
-        Ok(self.add_read_credits(new_bytes))
+        Ok(self.add_read_credits(credit))
     }
 
     /// Process incoming RESET_STREAM frame
@@ -311,16 +320,16 @@ impl StreamsState {
             debug!("received illegal RESET_STREAM frame");
         })?;
 
-        let rs = match self
+        // Create state for this stream if the remote peer created it.
+        let newly_created = self.ensure_remote(id);
+
+        let Some(rs) = self
             .recv
             .get_mut(&id)
             .map(get_or_insert_recv(self.stream_receive_window))
-        {
-            Some(stream) => stream,
-            None => {
-                trace!("received RESET_STREAM on closed stream");
-                return Ok(ShouldTransmit(false));
-            }
+        else {
+            trace!("received RESET_STREAM on closed stream");
+            return Ok(ShouldTransmit(false));
         };
 
         // State transition
@@ -333,45 +342,47 @@ impl StreamsState {
             // Redundant reset
             return Ok(ShouldTransmit(false));
         }
-        let bytes_read = rs.assembler.bytes_read();
+        let credit = rs.take_unread_credit();
         let stopped = rs.stopped;
         let end = rs.end;
         if stopped {
             // Stopped streams should be disposed immediately on reset
             let rs = self.recv.remove(&id).flatten().unwrap();
             self.stream_recv_freed(id, rs);
+        } else if !newly_created {
+            // Newly opened streams are inherently readable; the app discovers them via
+            // `StreamEvent::Opened` and a separate `Readable` would be redundant.
+            self.events.push_back(StreamEvent::Readable { id });
         }
-        self.on_stream_frame(!stopped, id);
 
-        // Update connection-level flow control
-        Ok(if bytes_read != final_offset.into_inner() {
-            // bytes_read is always <= end, so this won't underflow.
-            self.data_recvd = self
-                .data_recvd
-                .saturating_add(u64::from(final_offset) - end);
-            self.add_read_credits(u64::from(final_offset) - bytes_read)
-        } else {
-            ShouldTransmit(false)
+        // Update connection-level flow control. `reset` checked that end <= final_offset.
+        self.data_recvd = self
+            .data_recvd
+            .saturating_add(u64::from(final_offset) - end);
+        Ok(match credit {
+            0 => ShouldTransmit(false),
+            _ => self.add_read_credits(credit),
         })
     }
 
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
     pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
+        // Create state for this stream if the remote peer created it.
+        self.ensure_remote(id);
+
         let max_send_data = self.max_send_data(id);
-        let stream = match self
+        let Some(stream) = self
             .send
             .get_mut(&id)
-            .map(get_or_insert_send(max_send_data))
-        {
-            Some(ss) => ss,
-            None => return,
+            .map(get_or_insert_send(max_send_data, self.default_incremental))
+        else {
+            return;
         };
 
         if stream.try_stop(error_code) {
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });
-            self.on_stream_frame(false, id);
         }
     }
 
@@ -387,14 +398,32 @@ impl StreamsState {
         }
     }
 
-    /// Whether any stream data is queued, regardless of control frames
-    pub(crate) fn can_send_stream_data(&self) -> bool {
-        // Reset streams may linger in the pending stream list, but will never produce stream frames
-        self.pending.iter().any(|stream| {
+    /// Whether sticky-to-this-path stream data is pending, excluding control frames.
+    pub(crate) fn can_send_sticky_stream_data(&self, path: PathId) -> bool {
+        self.pending
+            .sticky
+            .get(&PathIdKey(path))
+            .is_some_and(|heap| {
+                heap.iter().any(|pending| {
+                    // Empty writes and late ACKs can leave entries without pending
+                    // work; loss recovery can requeue reset streams.
+                    self.send
+                        .get(&pending.id)
+                        .and_then(|s| s.as_ref())
+                        .is_some_and(|stream| !stream.is_reset() && stream.is_pending())
+                })
+            })
+    }
+
+    /// Whether non-path-sticky stream data is pending, excluding control frames.
+    pub(crate) fn can_send_any_stream_data(&self) -> bool {
+        self.pending.any.iter().any(|pending| {
+            // Empty writes and late ACKs can leave entries without pending work; loss
+            // recovery can requeue reset streams.
             self.send
-                .get(&stream.id)
+                .get(&pending.id)
                 .and_then(|s| s.as_ref())
-                .is_some_and(|s| !s.is_reset())
+                .is_some_and(|stream| !stream.is_reset() && stream.is_pending())
         })
     }
 
@@ -415,13 +444,11 @@ impl StreamsState {
     ) {
         // RESET_STREAM
         while builder.frame_space_remaining() > frame::ResetStream::SIZE_BOUND {
-            let (id, error_code) = match pending.reset_stream.pop() {
-                Some(x) => x,
-                None => break,
+            let Some((id, error_code)) = pending.reset_stream.pop() else {
+                break;
             };
-            let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                Some(x) => x,
-                None => continue,
+            let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
+                continue;
             };
             let frame = frame::ResetStream {
                 id,
@@ -433,9 +460,8 @@ impl StreamsState {
 
         // STOP_SENDING
         while builder.frame_space_remaining() > frame::StopSending::SIZE_BOUND {
-            let frame = match pending.stop_sending.pop() {
-                Some(x) => x,
-                None => break,
+            let Some(frame) = pending.stop_sending.pop() else {
+                break;
             };
             // We may need to transmit STOP_SENDING even for streams whose state we have discarded,
             // because we are able to discard local state for stopped streams immediately upon
@@ -473,14 +499,13 @@ impl StreamsState {
                 None => break,
             };
             pending.max_stream_data.remove(&id);
-            let rs = match self
+            let Some(rs) = self
                 .recv
                 .get_mut(&id)
                 .and_then(|s| s.as_mut())
                 .and_then(|s| s.as_open_recv_mut())
-            {
-                Some(x) => x,
-                None => continue,
+            else {
+                continue;
             };
             if !rs.can_send_flow_control() {
                 continue;
@@ -502,34 +527,49 @@ impl StreamsState {
             let count = self.max_remote[dir as usize];
             builder.write_frame(frame::MaxStreams { dir, count }, stats);
         }
+
+        // STREAMS_BLOCKED
+        for dir in Dir::iter() {
+            if self.streams_blocked[dir as usize] {
+                pending.streams_blocked[dir as usize] = true;
+                self.streams_blocked[dir as usize] = false;
+            }
+
+            if !pending.streams_blocked[dir as usize] || builder.frame_space_remaining() <= 9 {
+                continue;
+            }
+
+            pending.streams_blocked[dir as usize] = false;
+            let limit = self.max[dir as usize];
+            builder.write_frame(frame::StreamsBlocked { dir, limit }, stats);
+        }
     }
 
     pub(in crate::connection) fn write_stream_frames<'a, 'b>(
         &mut self,
         builder: &mut PacketBuilder<'a, 'b>,
-        fair: bool,
         stats: &mut FrameStats,
+        path: PathId,
+        include_affinity_any: bool,
     ) {
         while builder.frame_space_remaining() > frame::Stream::SIZE_BOUND {
             // Pop the stream of the highest priority that currently has pending data. If
             // the stream still has some pending data left after writing, it will be
             // reinserted, otherwise not
-            let Some(stream) = self.pending.pop() else {
+            let Some(pending) = self.pending.pop(path, include_affinity_any) else {
                 break;
             };
 
-            let id = stream.id;
+            let id = pending.id;
 
-            let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                Some(s) => s,
+            let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
                 // Stream was reset with pending data and the reset was acknowledged
-                None => continue,
+                continue;
             };
 
-            // Reset streams aren't removed from the pending list and still exist while the peer
-            // hasn't acknowledged the reset, but should not generate STREAM frames, so we need to
-            // check for them explicitly.
-            if stream.is_reset() {
+            // Loss recovery can requeue reset streams. Empty writes or late ACKs can leave
+            // queued streams with no pending data or FIN.
+            if stream.is_reset() || !stream.is_pending() {
                 continue;
             }
 
@@ -544,15 +584,12 @@ impl StreamsState {
             }
 
             if stream.is_pending() {
-                // If the stream still has pending data, reinsert it, possibly with an updated priority value
-                // Fairness with other streams is achieved by implementing round-robin scheduling,
-                // so that the other streams will have a chance to write data
-                // before we touch this stream again.
-                if fair {
-                    self.pending.push_pending(id, stream.priority);
-                } else {
-                    self.pending.reinsert_pending(id, stream.priority);
-                }
+                // If the stream still has pending data, reinsert it, possibly with an updated
+                // priority value. Fairness with other streams in the incremental case is achieved
+                // with round-robin scheduling, so that the other streams will have a chance to
+                // write data before we touch this stream again.
+                self.pending
+                    .push_pending(id, stream.priority, stream.incremental, stream.affinity);
             }
 
             let range = offsets.clone();
@@ -563,32 +600,15 @@ impl StreamsState {
     }
 
     #[cfg(test)]
-    fn write_frames_for_test(&mut self, capacity: usize, fair: bool) -> frame::StreamMetaVec {
+    fn write_frames_for_test(&mut self, capacity: usize) -> frame::StreamMetaVec {
         let buf = &mut Vec::with_capacity(capacity);
-        let mut tbuf = crate::connection::TransmitBuf::new(buf, std::num::NonZeroUsize::MIN, 1_200);
+        let mut tbuf =
+            crate::connection::TransmitBuf::new(buf, core::num::NonZeroUsize::MIN, 1_200);
         tbuf.start_new_datagram_with_size(capacity);
         let builder = &mut PacketBuilder::simple_data_buf(&mut tbuf);
         let stats = &mut FrameStats::default();
-        self.write_stream_frames(builder, fair, stats);
+        self.write_stream_frames(builder, stats, PathId::ZERO, true);
         builder.sent_frames().stream_frames.clone()
-    }
-
-    /// Notify the application that new streams were opened or a stream became readable.
-    fn on_stream_frame(&mut self, notify_readable: bool, stream: StreamId) {
-        if stream.initiator() == self.side {
-            // Notifying about the opening of locally-initiated streams would be redundant.
-            if notify_readable {
-                self.events.push_back(StreamEvent::Readable { id: stream });
-            }
-            return;
-        }
-        let next = &mut self.next_remote[stream.dir() as usize];
-        if stream.index() >= *next {
-            *next = stream.index() + 1;
-            self.opened[stream.dir() as usize] = true;
-        } else if notify_readable {
-            self.events.push_back(StreamEvent::Readable { id: stream });
-        }
     }
 
     pub(crate) fn received_ack_of(&mut self, frame: frame::StreamMeta) {
@@ -597,15 +617,12 @@ impl StreamsState {
             hash_map::Entry::Occupied(e) => e,
         };
 
-        let stream = match entry.get_mut().as_mut() {
-            Some(s) => s,
-            None => {
-                // Because we only call this after sending data on this stream,
-                // this closure should be unreachable. If we did somehow screw that up,
-                // then we might hit an underflow below with unpredictable effects down
-                // the line. Best to short-circuit.
-                return;
-            }
+        let Some(stream) = entry.get_mut().as_mut() else {
+            // Because we only call this after sending data on this stream,
+            // this closure should be unreachable. If we did somehow screw that up,
+            // then we might hit an underflow below with unpredictable effects down
+            // the line. Best to short-circuit.
+            return;
         };
 
         if stream.is_reset() {
@@ -614,24 +631,32 @@ impl StreamsState {
         }
         let id = frame.id;
         self.unacked_data -= frame.offsets.end - frame.offsets.start;
+        let was_pending = stream.is_pending();
         if !stream.ack(frame) {
             // The stream is unfinished or may still need retransmits
             return;
         }
 
+        if was_pending {
+            self.pending.remove(id);
+        }
         entry.remove_entry();
         self.stream_freed(id, StreamHalf::Send);
         self.events.push_back(StreamEvent::Finished { id });
     }
 
     pub(crate) fn retransmit(&mut self, frame: frame::StreamMeta) {
-        let stream = match self.send.get_mut(&frame.id).and_then(|s| s.as_mut()) {
+        let Some(stream) = self.send.get_mut(&frame.id).and_then(|s| s.as_mut()) else {
             // Loss of data on a closed stream is a noop
-            None => return,
-            Some(x) => x,
+            return;
         };
         if !stream.is_pending() {
-            self.pending.push_pending(frame.id, stream.priority);
+            self.pending.push_pending(
+                frame.id,
+                stream.priority,
+                stream.incremental,
+                stream.affinity,
+            );
         }
         stream.fin_pending |= frame.fin;
         stream.pending.retransmit(frame.offsets);
@@ -641,9 +666,8 @@ impl StreamsState {
         for dir in Dir::iter() {
             for index in 0..self.next[dir as usize] {
                 let id = StreamId::new(Side::Client, dir, index);
-                let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                    Some(stream) => stream,
-                    None => continue,
+                let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
+                    continue;
                 };
                 if stream.pending.is_fully_acked() && !stream.fin_pending {
                     // Stream data can't be acked in 0-RTT, so we must not have sent anything on
@@ -651,7 +675,12 @@ impl StreamsState {
                     continue;
                 }
                 if !stream.is_pending() {
-                    self.pending.push_pending(id, stream.priority);
+                    self.pending.push_pending(
+                        id,
+                        stream.priority,
+                        stream.incremental,
+                        stream.affinity,
+                    );
                 }
                 stream.pending.retransmit_all_for_0rtt();
             }
@@ -672,6 +701,7 @@ impl StreamsState {
         let current = &mut self.max[dir as usize];
         if count > *current {
             *current = count;
+            self.streams_blocked[dir as usize] = false;
             self.events.push_back(StreamEvent::Available { dir });
         }
 
@@ -695,12 +725,15 @@ impl StreamsState {
             ));
         }
 
+        // Create state for this stream if the remote peer created it.
+        self.ensure_remote(id);
+
         let write_limit = self.write_limit();
         let max_send_data = self.max_send_data(id);
         if let Some(ss) = self
             .send
             .get_mut(&id)
-            .map(get_or_insert_send(max_send_data))
+            .map(get_or_insert_send(max_send_data, self.default_incremental))
         {
             if ss.increase_max_data(offset) {
                 if write_limit > 0 {
@@ -720,7 +753,6 @@ impl StreamsState {
             ));
         }
 
-        self.on_stream_frame(false, id);
         Ok(())
     }
 
@@ -740,16 +772,15 @@ impl StreamsState {
 
         if self.write_limit() > 0 {
             while let Some(id) = self.connection_blocked.pop() {
-                let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                    None => continue,
-                    Some(s) => s,
+                let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
+                    continue;
                 };
 
                 debug_assert!(stream.connection_blocked);
                 stream.connection_blocked = false;
 
-                // If it's no longer sensible to write to a stream (even to detect an error) then don't
-                // report it.
+                // If it's no longer sensible to write to a stream (even to detect an error) then
+                // don't report it.
                 if stream.is_writable() && stream.max_data > stream.offset() {
                     return Some(StreamEvent::Writable { id });
                 }
@@ -838,17 +869,49 @@ impl StreamsState {
         expanded
     }
 
-    pub(super) fn insert(&mut self, remote: bool, id: StreamId) {
-        let bi = id.dir() == Dir::Bi;
-        // bidirectional OR (unidirectional AND NOT remote)
-        if bi || !remote {
-            assert!(self.send.insert(id, None).is_none());
-        }
-        // bidirectional OR (unidirectional AND remote)
-        if bi || remote {
+    /// Insert `(id, None)` placeholders for a locally-initiated stream into `send` (and `recv`
+    /// for bidi). Called from `Streams::open`; the caller guarantees the id is fresh.
+    pub(super) fn insert_local(&mut self, id: StreamId) {
+        debug_assert_eq!(id.initiator(), self.side);
+        assert!(self.send.insert(id, None).is_none());
+        if id.dir() == Dir::Bi {
             let recv = self.free_recv.pop();
             assert!(self.recv.insert(id, recv).is_none());
         }
+    }
+
+    /// Allocate any new remote streams when a packet arrives for a stream id.
+    /// Any streams above `next_remote` are considered in the default state, avoiding allocations.
+    /// Once we receive a packet for a new remote stream, we advance `next_remote` and allocate
+    /// actual state. If there's a gap, we insert `None` placeholders for the missing streams.
+    /// Returns `true` if `id` was a newly allocated remote stream.
+    fn ensure_remote(&mut self, id: StreamId) -> bool {
+        let dir = id.dir();
+        let dir_idx = dir as usize;
+
+        // If we initiated this stream, nothing to do
+        if id.initiator() == self.side
+            // If this stream is larger than the max allowed, return.
+            // NOTE: STREAM/RESET_STREAM already enforces this, however STOP_SENDING/MAX_STREAM_DATA do not
+            || id.index() >= self.max_remote[dir_idx]
+            // If this stream has already been opened, nothing to do
+            || id.index() < self.next_remote[dir_idx]
+        {
+            return false;
+        }
+
+        // Create all of the streams between the largest opened and this stream.
+        for i in self.next_remote[dir_idx]..=id.index() {
+            let id = StreamId::new(!self.side, dir, i);
+            let recv = self.free_recv.pop();
+            assert!(self.recv.insert(id, recv).is_none());
+            if dir == Dir::Bi {
+                assert!(self.send.insert(id, None).is_none());
+            }
+        }
+        self.next_remote[dir_idx] = id.index() + 1;
+        self.opened[dir_idx] = true;
+        true
     }
 
     /// Adds credits to the connection flow control window
@@ -919,8 +982,9 @@ impl StreamsState {
 #[inline]
 pub(super) fn get_or_insert_send(
     max_data: VarInt,
+    incremental: bool,
 ) -> impl Fn(&mut Option<Box<Send>>) -> &mut Box<Send> {
-    move |opt| opt.get_or_insert_with(|| Send::new(max_data))
+    move |opt| opt.get_or_insert_with(|| Send::new(max_data, incremental))
 }
 
 #[inline]
@@ -940,6 +1004,8 @@ pub(super) fn get_or_insert_recv(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
     use crate::{
         ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
@@ -955,6 +1021,7 @@ mod tests {
             1024 * 1024,
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
+            true,
         )
     }
 
@@ -967,6 +1034,7 @@ mod tests {
             1024 * 1024,
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
+            true,
         );
         let id = StreamId::new(Side::Server, Dir::Uni, 0);
         let initial_max = client.local_max_data;
@@ -1168,6 +1236,7 @@ mod tests {
         assert!(recv.stop(0u32.into()).is_err());
         assert_eq!(recv.read(true).err(), Some(ReadableError::ClosedStream));
         assert_eq!(recv.read(false).err(), Some(ReadableError::ClosedStream));
+        assert!(recv.is_ordered().is_err());
 
         assert_eq!(client.local_max_data - initial_max, 32);
         assert_eq!(
@@ -1186,6 +1255,33 @@ mod tests {
         );
         assert_eq!(client.local_max_data - initial_max, 48);
         assert!(!client.recv.contains_key(&id));
+    }
+
+    #[test]
+    fn recv_stream_ordering_mode() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let _ = client
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(b"hello"),
+                },
+                5,
+            )
+            .unwrap();
+
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        assert_eq!(recv.is_ordered(), Ok(true));
+        let _ = recv.read(false).unwrap().finalize();
+        assert_eq!(recv.is_ordered(), Ok(false));
     }
 
     #[test]
@@ -1233,6 +1329,81 @@ mod tests {
         );
         assert!(!client.recv.contains_key(&id), "stream state is freed");
         assert_eq!(client.max_remote[Dir::Uni as usize], prev_max + 1);
+    }
+
+    /// Connection-level credit for a stream that is both stopped and reset must be issued once
+    #[test]
+    fn stopped_reset_flow_control() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let initial_max = client.local_max_data;
+        let _ = client
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; 32]),
+                },
+                32,
+            )
+            .unwrap();
+
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        recv.stop(0u32.into()).unwrap();
+        assert_eq!(client.local_max_data - initial_max, 32);
+
+        let _ = client
+            .received_reset(frame::ResetStream {
+                id,
+                error_code: 0u32.into(),
+                final_offset: 64u32.into(),
+            })
+            .unwrap();
+        assert_eq!(client.data_recvd, 64);
+        assert_eq!(client.local_max_data - initial_max, 64);
+    }
+
+    /// Connection-level credit for a stream that is both reset and stopped must be issued once
+    #[test]
+    fn reset_stopped_flow_control() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let initial_max = client.local_max_data;
+        let _ = client
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; 32]),
+                },
+                32,
+            )
+            .unwrap();
+        let _ = client
+            .received_reset(frame::ResetStream {
+                id,
+                error_code: 0u32.into(),
+                final_offset: 64u32.into(),
+            })
+            .unwrap();
+        assert_eq!(client.local_max_data - initial_max, 64);
+
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        recv.stop(0u32.into()).unwrap();
+        assert_eq!(client.data_recvd, 64);
+        assert_eq!(client.local_max_data - initial_max, 64);
     }
 
     #[test]
@@ -1342,12 +1513,106 @@ mod tests {
         high.set_priority(1).unwrap();
         high.write(b"high").unwrap();
 
-        let meta = server.write_frames_for_test(40, true);
+        let meta = server.write_frames_for_test(40);
         assert_eq!(meta[0].id, id_high);
         assert_eq!(meta[1].id, id_mid);
         assert_eq!(meta[2].id, id_low);
 
-        assert!(!server.can_send_stream_data());
+        assert!(!server.can_send_any_stream_data());
+        assert_eq!(server.pending.len(), 0);
+    }
+
+    #[test]
+    fn affinity_queues_share_priority_and_recency() {
+        use crate::StreamAffinity::{Any, Sticky};
+
+        let mut queue = PendingStreamsQueue::new();
+        let ids = [0, 1, 2, 3].map(|i| StreamId::new(Side::Client, Dir::Uni, i));
+        let path = PathId::ZERO;
+        queue.push_pending(ids[0], 0, true, Any);
+        queue.push_pending(ids[1], 0, true, Sticky(path));
+        queue.push_pending(ids[2], 0, true, Sticky(path));
+        queue.push_pending(ids[3], 1, true, Sticky(path));
+        assert_eq!(queue.pop(path, true).unwrap().id, ids[3]);
+
+        // One Any stream and two sticky streams get equal turns, not equal bucket shares.
+        for _ in 0..2 {
+            for (id, affinity) in [
+                (ids[0], Any),
+                (ids[1], Sticky(path)),
+                (ids[2], Sticky(path)),
+            ] {
+                assert_eq!(queue.pop(path, true).unwrap().id, id);
+                queue.push_pending(id, 0, true, affinity);
+            }
+        }
+
+        // Moving a queued stream keeps its turn relative to streams in the destination bucket.
+        queue.move_pending(ids[0], Some(path));
+        for id in &ids[..3] {
+            assert_eq!(queue.pop(path, true).unwrap().id, *id);
+        }
+        assert_eq!(queue.len(), 0);
+        assert!(queue.sticky.is_empty());
+    }
+
+    #[test]
+    fn unblocking_requeues_after_eligible_streams() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 2u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let first = streams.open(Dir::Bi).unwrap();
+        let second = streams.open(Dir::Bi).unwrap();
+        for id in [first, second] {
+            SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            }
+            .write(&[0; 200])
+            .unwrap();
+        }
+
+        let frames = server.write_frames_for_test(40);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].id, first);
+
+        SendStream {
+            id: first,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .set_affinity(crate::StreamAffinity::Block)
+        .unwrap();
+        assert_eq!(server.pending.len(), 1);
+        let frames = server.write_frames_for_test(40);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].id, second);
+        assert_eq!(server.pending.len(), 1);
+
+        SendStream {
+            id: first,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .set_affinity(crate::StreamAffinity::Any)
+        .unwrap();
+        let frames = server.write_frames_for_test(1000);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].id, second);
+        assert_eq!(frames[1].id, first);
         assert_eq!(server.pending.len(), 0);
     }
 
@@ -1400,7 +1665,7 @@ mod tests {
         };
         high.set_priority(-1).unwrap();
 
-        let meta = server.write_frames_for_test(40, true);
+        let meta = server.write_frames_for_test(40);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_high);
 
@@ -1408,96 +1673,250 @@ mod tests {
         assert_eq!(server.pending.len(), 2);
 
         // Send the remaining data. The initial mid priority one should go first now
-        let meta = server.write_frames_for_test(1000 - 40, true);
+        let meta = server.write_frames_for_test(1000 - 40);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
         assert_eq!(meta[1].id, id_high);
 
-        assert!(!server.can_send_stream_data());
+        assert!(!server.can_send_any_stream_data());
         assert_eq!(server.pending.len(), 0);
     }
 
     #[test]
     fn same_stream_priority() {
         for fair in [true, false] {
-            let mut server = make(Side::Server);
-            server.set_params(&TransportParameters {
-                initial_max_streams_bidi: 3u32.into(),
-                initial_max_data: 300u32.into(),
-                initial_max_stream_data_bidi_remote: 300u32.into(),
-                ..TransportParameters::default()
-            });
+            for incremental in [None, Some(true), Some(false)] {
+                let mut server = make(Side::Server);
+                server.set_params(&TransportParameters {
+                    initial_max_streams_bidi: 3u32.into(),
+                    initial_max_data: 300u32.into(),
+                    initial_max_stream_data_bidi_remote: 300u32.into(),
+                    ..TransportParameters::default()
+                });
+                server.default_incremental = fair;
+                let expected_incremental = incremental.unwrap_or(fair);
 
-            let (mut pending, state) = (Retransmits::default(), ConnState::established());
-            let mut streams = Streams {
-                state: &mut server,
-                conn_state: &state,
-            };
+                let (mut pending, state) = (Retransmits::default(), ConnState::established());
+                let mut streams = Streams {
+                    state: &mut server,
+                    conn_state: &state,
+                };
 
-            // a, b and c all have the same priority
-            let id_a = streams.open(Dir::Bi).unwrap();
-            let id_b = streams.open(Dir::Bi).unwrap();
-            let id_c = streams.open(Dir::Bi).unwrap();
+                // a, b and c all have the same priority
+                let id_a = streams.open(Dir::Bi).unwrap();
+                let id_b = streams.open(Dir::Bi).unwrap();
+                let id_c = streams.open(Dir::Bi).unwrap();
 
-            let mut stream_a = SendStream {
-                id: id_a,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            stream_a.write(&[b'a'; 100]).unwrap();
+                let mut stream_a = SendStream {
+                    id: id_a,
+                    state: &mut server,
+                    pending: &mut pending,
+                    conn_state: &state,
+                };
 
-            let mut stream_b = SendStream {
-                id: id_b,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            stream_b.write(&[b'b'; 100]).unwrap();
+                // Verify the stream's default incremental value before and after setting it
+                assert_eq!(stream_a.incremental().unwrap(), fair);
 
-            let mut stream_c = SendStream {
-                id: id_c,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            stream_c.write(&[b'c'; 100]).unwrap();
-
-            let mut metas = vec![];
-
-            // loop until all the streams are written
-            loop {
-                let meta = server.write_frames_for_test(40, fair);
-                if meta.is_empty() {
-                    break;
+                if let Some(i) = incremental {
+                    stream_a.set_incremental(i).unwrap();
                 }
-                metas.extend(meta);
-            }
 
-            assert!(!server.can_send_stream_data());
-            assert_eq!(server.pending.len(), 0);
+                assert_eq!(stream_a.incremental().unwrap(), expected_incremental);
+                stream_a.write(&[b'a'; 100]).unwrap();
 
-            let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
-            if fair {
-                // When fairness is enabled, if we run out of buffer space to write out a stream,
-                // the stream is re-queued after all the streams with the same priority.
-                assert_eq!(
-                    stream_ids,
-                    vec![id_a, id_b, id_c, id_a, id_b, id_c, id_a, id_b, id_c]
-                );
-            } else {
-                // When fairness is disabled the stream is re-queued before all the other streams
-                // with the same priority.
-                assert_eq!(
-                    stream_ids,
-                    vec![id_a, id_a, id_a, id_b, id_b, id_b, id_c, id_c, id_c]
-                );
+                let mut stream_b = SendStream {
+                    id: id_b,
+                    state: &mut server,
+                    pending: &mut pending,
+                    conn_state: &state,
+                };
+
+                // Allocate the stream using the default
+                stream_b.set_priority(0).unwrap();
+                if let Some(i) = incremental {
+                    stream_b.set_incremental(i).unwrap();
+                }
+
+                assert_eq!(stream_b.incremental().unwrap(), expected_incremental);
+                stream_b.write(&[b'b'; 100]).unwrap();
+
+                let mut stream_c = SendStream {
+                    id: id_c,
+                    state: &mut server,
+                    pending: &mut pending,
+                    conn_state: &state,
+                };
+
+                if let Some(i) = incremental {
+                    stream_c.set_incremental(i).unwrap();
+                }
+
+                stream_c.write(&[b'c'; 100]).unwrap();
+
+                let mut metas = vec![];
+
+                // loop until all the streams are written
+                loop {
+                    let meta = server.write_frames_for_test(40);
+                    if meta.is_empty() {
+                        break;
+                    }
+                    metas.extend(meta);
+                }
+
+                assert!(!server.can_send_any_stream_data());
+                assert_eq!(server.pending.len(), 0);
+
+                let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
+
+                if expected_incremental {
+                    // When fairness is enabled, if we run out of buffer space to write out a
+                    // stream, the stream is re-queued after all the streams
+                    // with the same priority.
+                    assert_eq!(
+                        stream_ids,
+                        vec![id_a, id_b, id_c, id_a, id_b, id_c, id_a, id_b, id_c]
+                    );
+                } else {
+                    // When fairness is disabled the stream is re-queued before all the other
+                    // streams with the same priority.
+                    assert_eq!(
+                        stream_ids,
+                        vec![id_a, id_a, id_a, id_b, id_b, id_b, id_c, id_c, id_c]
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn unfair_priority_bump() {
+    fn fair_scheduling_with_strict_priority() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 7u32.into(),
+            initial_max_data: 700u32.into(),
+            initial_max_stream_data_bidi_remote: 700u32.into(),
+            ..TransportParameters::default()
+        });
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+
+        // a, b, c, and d have the default urgency
+        // e, f have the highest urgency; g the lowest
+        // c, d, and e are non-incremental
+        let id_a = streams.open(Dir::Bi).unwrap();
+        let id_b = streams.open(Dir::Bi).unwrap();
+        let id_c = streams.open(Dir::Bi).unwrap();
+        let id_d = streams.open(Dir::Bi).unwrap();
+        let id_e = streams.open(Dir::Bi).unwrap();
+        let id_f = streams.open(Dir::Bi).unwrap();
+        let id_g = streams.open(Dir::Bi).unwrap();
+
+        let mut stream_a = SendStream {
+            id: id_a,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_a.set_priority(0).unwrap();
+        stream_a.set_incremental(true).unwrap();
+        stream_a.write(&[b'a'; 100]).unwrap();
+
+        let mut stream_b = SendStream {
+            id: id_b,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_b.set_priority(0).unwrap();
+        stream_b.set_incremental(true).unwrap();
+        stream_b.write(&[b'b'; 100]).unwrap();
+
+        let mut stream_d = SendStream {
+            id: id_d,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_d.set_priority(0).unwrap();
+        stream_d.set_incremental(false).unwrap();
+        stream_d.write(&[b'd'; 100]).unwrap();
+
+        // Write to C *after* D to test stream ID order rather than write order.
+        let mut stream_c = SendStream {
+            id: id_c,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_c.set_priority(0).unwrap();
+        stream_c.set_incremental(false).unwrap();
+        stream_c.write(&[b'c'; 100]).unwrap();
+
+        let mut stream_e = SendStream {
+            id: id_e,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        // Mark stream e as non-incremental with the highest priority
+        stream_e.set_priority(i32::MAX).unwrap();
+        stream_e.set_incremental(false).unwrap();
+        stream_e.write(&[b'e'; 100]).unwrap();
+
+        let mut stream_f = SendStream {
+            id: id_f,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_f.set_priority(i32::MAX).unwrap();
+        stream_f.set_incremental(true).unwrap();
+        stream_f.write(&[b'f'; 100]).unwrap();
+
+        let mut stream_g = SendStream {
+            id: id_g,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream_g.set_priority(i32::MIN).unwrap();
+        stream_g.set_incremental(true).unwrap();
+        stream_g.write(&[b'g'; 100]).unwrap();
+
+        let mut metas = vec![];
+
+        // loop until all the streams are written
+        loop {
+            let meta = server.write_frames_for_test(40);
+            if meta.is_empty() {
+                break;
+            }
+            metas.extend(meta);
+        }
+
+        assert!(!server.can_send_any_stream_data());
+        assert_eq!(server.pending.len(), 0);
+
+        let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(
+            stream_ids,
+            vec![
+                id_e, id_e, id_e, // non-incremental before incremental, highest urgency
+                id_f, id_f, id_f, // high-prio i=true sends before low-prio i=false
+                id_c, id_c, id_c, id_d, id_d, id_d, // non-incremental tie sorts by stream ID
+                id_a, id_b, id_a, id_b, id_a, id_b, // incremental, round-robin scheduling
+                id_g, id_g, id_g // incremental, scheduled alone due to lowest priority
+            ]
+        );
+    }
+
+    #[test]
+    fn priority_bump() {
         let mut server = make(Side::Server);
         server.set_params(&TransportParameters {
             initial_max_streams_bidi: 3u32.into(),
@@ -1523,6 +1942,7 @@ mod tests {
             pending: &mut pending,
             conn_state: &state,
         };
+        stream_a.set_incremental(false).unwrap();
         stream_a.write(&[b'a'; 100]).unwrap();
 
         let mut stream_b = SendStream {
@@ -1531,12 +1951,13 @@ mod tests {
             pending: &mut pending,
             conn_state: &state,
         };
+        stream_b.set_incremental(false).unwrap();
         stream_b.write(&[b'b'; 100]).unwrap();
 
         let mut metas = vec![];
 
         // Write the first chunk of stream_a
-        let meta = server.write_frames_for_test(40, false);
+        let meta = server.write_frames_for_test(40);
         assert!(!meta.is_empty());
         metas.extend(meta);
 
@@ -1548,26 +1969,27 @@ mod tests {
             conn_state: &state,
         };
         stream_c.set_priority(1).unwrap();
+        stream_c.set_incremental(false).unwrap();
         stream_c.write(&[b'b'; 100]).unwrap();
 
         // loop until all the streams are written
         loop {
-            let meta = server.write_frames_for_test(40, false);
+            let meta = server.write_frames_for_test(40);
             if meta.is_empty() {
                 break;
             }
             metas.extend(meta);
         }
 
-        assert!(!server.can_send_stream_data());
+        assert!(!server.can_send_any_stream_data());
         assert_eq!(server.pending.len(), 0);
 
         let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(
             stream_ids,
-            // stream_c bumps stream_b but doesn't bump stream_a which had already been partly
-            // written out
-            vec![id_a, id_a, id_a, id_c, id_c, id_c, id_b, id_b, id_b]
+            // stream_c bumps stream_a which had already been partly written out
+            // when stream_c completes, resume stream_a since its stream_id is lower
+            vec![id_a, id_c, id_c, id_c, id_a, id_a, id_b, id_b, id_b]
         );
     }
 
@@ -1624,7 +2046,40 @@ mod tests {
         stream.reset(0u32.into()).unwrap();
 
         assert_eq!(pending.reset_stream, &[(id, 0u32.into())]);
-        assert!(!server.can_send_stream_data());
+        assert!(!server.can_send_any_stream_data());
+    }
+
+    #[test]
+    fn reset_streams_hold_at_most_one_send_window() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 2u32.into(),
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let window: alloc::sync::Arc<[u8]> = vec![0xFF; server.send_window as usize].into();
+
+        for _ in 0..2 {
+            let id = Streams {
+                state: &mut server,
+                conn_state: &state,
+            }
+            .open(Dir::Uni)
+            .unwrap();
+            let mut stream = SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            let _ = stream.write_chunks(&mut &mut [Bytes::from_owner(window.clone())][..]);
+            stream.reset(0u32.into()).unwrap();
+        }
+
+        let windows_held = alloc::sync::Arc::strong_count(&window) - 1;
+        assert!(windows_held <= 1, "{windows_held} send windows held");
     }
 
     #[test]
@@ -1819,10 +2274,168 @@ mod tests {
         for _ in 0..2 {
             client.set_max_concurrent(Dir::Uni, 200u32.into());
             client.set_max_concurrent(Dir::Bi, 201u32.into());
-            assert_eq!(client.recv.len(), 200 + 201);
             assert_eq!(client.max_remote[Dir::Uni as usize], 200);
             assert_eq!(client.max_remote[Dir::Bi as usize], 201);
+            assert_eq!(client.allocated_remote_count[Dir::Uni as usize], 200);
+            assert_eq!(client.allocated_remote_count[Dir::Bi as usize], 201);
+            // Slots are materialized lazily: no remote stream has been touched yet.
+            assert!(client.recv.is_empty());
+            assert!(client.send.is_empty());
         }
+    }
+
+    #[test]
+    fn lazy_remote_allocation_starts_empty() {
+        // `StreamsState::new` must not pre-populate `send`/`recv` with placeholder slots.
+        let client = StreamsState::new(
+            Side::Client,
+            10_000u32.into(),
+            10_000u32.into(),
+            1024 * 1024,
+            (1024 * 1024u32).into(),
+            (1024 * 1024u32).into(),
+            true,
+        );
+        // No slots allocated until a stream is actually received.
+        assert!(client.recv.is_empty());
+        assert!(client.send.is_empty());
+        assert_eq!(client.recv.capacity(), 0);
+        assert_eq!(client.send.capacity(), 0);
+    }
+
+    #[test]
+    fn out_of_order_implicit_open() {
+        // Receiving idx=5 implicitly opens idx 0..=4. A later frame for idx=3 must be
+        // processed normally, not dropped as "closed".
+        const STREAM_5_PAYLOAD: &[u8] = &[0xAA; 8];
+        const STREAM_3_PAYLOAD: &[u8] = &[0xBB; 4];
+
+        let mut client = make(Side::Client);
+        assert_eq!(
+            client.received(
+                frame::Stream {
+                    id: StreamId::new(Side::Server, Dir::Uni, 5),
+                    offset: 0,
+                    fin: true,
+                    data: Bytes::from_static(STREAM_5_PAYLOAD),
+                },
+                STREAM_5_PAYLOAD.len(),
+            ),
+            Ok(ShouldTransmit(false))
+        );
+        assert_eq!(client.next_remote[Dir::Uni as usize], 6);
+        assert_eq!(
+            client.received(
+                frame::Stream {
+                    id: StreamId::new(Side::Server, Dir::Uni, 3),
+                    offset: 0,
+                    fin: true,
+                    data: Bytes::from_static(STREAM_3_PAYLOAD),
+                },
+                STREAM_3_PAYLOAD.len(),
+            ),
+            Ok(ShouldTransmit(false))
+        );
+
+        let id = StreamId::new(Side::Server, Dir::Uni, 3);
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(
+            chunks.next(STREAM_3_PAYLOAD.len()).unwrap().unwrap().bytes,
+            STREAM_3_PAYLOAD
+        );
+        let _ = chunks.finalize();
+    }
+
+    #[test]
+    fn frame_for_closed_stream_is_dropped() {
+        // After a remote stream is fully freed, a subsequent frame for the same id must be
+        // dropped — absence from the map unambiguously means "closed" for ids below the
+        // frontier.
+        const PAYLOAD: &[u8] = &[0; 4];
+
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        assert_eq!(
+            client.received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: true,
+                    data: Bytes::from_static(PAYLOAD),
+                },
+                PAYLOAD.len(),
+            ),
+            Ok(ShouldTransmit(false))
+        );
+        // Stop the stream so it's fully freed.
+        let mut pending = Retransmits::default();
+        RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        }
+        .stop(0u32.into())
+        .unwrap();
+        assert!(!client.recv.contains_key(&id));
+
+        // A stray retransmit for the freed stream must be dropped without resurrecting state.
+        assert_eq!(
+            client.received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: true,
+                    data: Bytes::from_static(PAYLOAD),
+                },
+                PAYLOAD.len(),
+            ),
+            Ok(ShouldTransmit(false))
+        );
+        assert!(!client.recv.contains_key(&id));
+    }
+
+    #[test]
+    fn churn_keeps_maps_bounded() {
+        // Rapidly open + fully close a long sequence of remote streams. The maps must stay
+        // bounded (only active streams are materialized) even though thousands of ids have
+        // been used over the connection's lifetime.
+        const N: u64 = 5_000;
+
+        let mut client = make(Side::Client);
+        for i in 0..N {
+            let id = StreamId::new(Side::Server, Dir::Uni, i);
+            assert_eq!(
+                client.received(
+                    frame::Stream {
+                        id,
+                        offset: 0,
+                        fin: true,
+                        data: Bytes::from_static(&[0; 1]),
+                    },
+                    1,
+                ),
+                Ok(ShouldTransmit(false))
+            );
+            let mut pending = Retransmits::default();
+            let mut recv = RecvStream {
+                id,
+                state: &mut client,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            let _ = chunks.next(1).unwrap();
+            assert!(chunks.next(1).unwrap().is_none());
+            let _ = chunks.finalize();
+        }
+        // Every stream was fully drained; the map must be empty.
+        assert_eq!(client.recv.len(), 0);
+        assert_eq!(client.send.len(), 0);
     }
 
     #[test]
@@ -1859,7 +2472,8 @@ mod tests {
         assert_eq!(server.receive_window_shrink_debt, shrink_diff);
         let prev_local_max_data = server.local_max_data;
 
-        // credit twice, local_max_data does not change as it is absorbed by receive_window_shrink_debt
+        // credit twice, local_max_data does not change as it is absorbed by
+        // receive_window_shrink_debt
         let credits = 1024u64;
         for _ in 0..2 {
             let expected_receive_window_shrink_debt = server.receive_window_shrink_debt - credits;

@@ -48,20 +48,50 @@ fn hop_relays() -> hop_net::Relays {
     hop_net::Relays::Custom(vec![hop_relay])
 }
 
-fn hop_options(alpns: Vec<Vec<u8>>, online_timeout: Duration) -> hop_net::EndpointOptions {
+fn hop_options_for_kex(
+    alpns: Vec<Vec<u8>>,
+    online_timeout: Duration,
+    kex_mode: hop_net::PqKexMode,
+) -> hop_net::EndpointOptions {
     hop_net::EndpointOptions {
         relays: hop_relays(),
         alpns,
         online_timeout,
         local_discovery: true,
         port: None,
+        crypto_provider: kex_mode.crypto_provider(),
         ..Default::default()
     }
+}
+
+fn hop_options(alpns: Vec<Vec<u8>>, online_timeout: Duration) -> hop_net::EndpointOptions {
+    let kex_mode = hop_net::PqKexMode::from_env_opt().unwrap_or(hop_net::PqKexMode::PqRequired);
+    hop_options_for_kex(alpns, online_timeout, kex_mode)
 }
 
 /// Create an iroh endpoint configured for hosting (accepting connections).
 /// Waits up to 30 s for the relay so clients can find us.
 pub async fn create_host_endpoint(secret_key: SecretKey) -> Result<Endpoint> {
+    create_host_endpoint_with_kex(
+        secret_key,
+        hop_net::PqKexMode::from_env_opt().unwrap_or(hop_net::PqKexMode::PqRequired),
+    )
+    .await
+}
+
+/// Create a host endpoint honoring `pq_kex` from `config_dir/host_config.json` (or `HOP_PQ_KEX`).
+pub async fn create_host_endpoint_for_config(
+    secret_key: SecretKey,
+    config_dir: &std::path::Path,
+) -> Result<Endpoint> {
+    let kex_mode = crate::pq::effective_pq_kex_mode(config_dir);
+    create_host_endpoint_with_kex(secret_key, kex_mode).await
+}
+
+async fn create_host_endpoint_with_kex(
+    secret_key: SecretKey,
+    kex_mode: hop_net::PqKexMode,
+) -> Result<Endpoint> {
     let alpns = vec![
         ALPN_V4.to_vec(),
         ALPN_V3.to_vec(),
@@ -71,13 +101,26 @@ pub async fn create_host_endpoint(secret_key: SecretKey) -> Result<Endpoint> {
         // The host's own inbound-liveness probe (`health`): handshake only.
         ALPN_PROBE.to_vec(),
     ];
-    hop_net::bind(secret_key, &hop_options(alpns, Duration::from_secs(30))).await
+    hop_net::bind(secret_key, &hop_options_for_kex(alpns, Duration::from_secs(30), kex_mode)).await
 }
 
 /// Create an iroh endpoint configured for connecting (client mode): no ALPNs,
 /// and only a 5 s wait for the relay since discovery can still connect.
 pub async fn create_client_endpoint(secret_key: SecretKey) -> Result<Endpoint> {
     hop_net::bind(secret_key, &hop_options(Vec::new(), Duration::from_secs(5))).await
+}
+
+/// Create a client endpoint honoring `pq_kex` from `config_dir/host_config.json` (or `HOP_PQ_KEX`).
+pub async fn create_client_endpoint_for_config(
+    secret_key: SecretKey,
+    config_dir: &std::path::Path,
+) -> Result<Endpoint> {
+    let kex_mode = crate::pq::effective_pq_kex_mode(config_dir);
+    hop_net::bind(
+        secret_key,
+        &hop_options_for_kex(Vec::new(), Duration::from_secs(5), kex_mode),
+    )
+    .await
 }
 
 /// Derive a stable, dedicated secret key for the network-document endpoint, so
@@ -156,13 +199,12 @@ pub fn endpoint_id(endpoint: &Endpoint) -> EndpointId {
 mod tests {
     use super::*;
     use iroh::TransportAddr;
-    use std::collections::BTreeSet;
     use std::net::SocketAddr;
 
     #[test]
     fn a_dial_remembers_the_last_direct_path_per_host() {
-        let a = SecretKey::generate(&mut rand::rng()).public();
-        let b = SecretKey::generate(&mut rand::rng()).public();
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
         assert_eq!(last_direct_addr(&a), None);
         let addr: SocketAddr = "172.22.0.2:47868".parse().unwrap();
         remember_direct(a, addr);
@@ -208,8 +250,8 @@ mod tests {
         let public = mk_ip("136.38.27.175"); // real — keep
         let lan = mk_ip("192.168.1.10"); // real — keep
 
-        let input: BTreeSet<TransportAddr> =
-            [relay.clone(), vpn.clone(), public.clone(), lan.clone()].into_iter().collect();
+        let input: Vec<TransportAddr> =
+            vec![relay.clone(), vpn.clone(), public.clone(), lan.clone()];
         let kept = hop_addr_filter().apply(&input);
 
         assert!(kept.contains(&relay), "relay must survive");

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The merge gate: every e2e suite a networking / session / VPN change must pass.
 #
-#   run.sh                 core connection/auth/exec/transfer/fleet surface (55 tests)
+#   run.sh                 core connection/auth/exec/transfer/fleet surface (60 tests)
 #   vpn-e2e.sh             the only suite with a real TUN: routing, reboot,
 #                          read-ticket members, VPN self-repair
 #   vpn-three-node.sh      two members joining at once: every pair reaches

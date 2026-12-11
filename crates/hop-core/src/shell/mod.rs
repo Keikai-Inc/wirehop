@@ -759,8 +759,11 @@ fn spawn_cancellable_pty_reader(
         }
     }
     let owned = unsafe { OwnedFd::from_raw_fd(dup) };
-    let async_fd = tokio::io::unix::AsyncFd::with_interest(owned, tokio::io::Interest::READABLE)
-        .context("register PTY master with reactor")?;
+    // SAFETY: `owned` is a freshly dup'd, non-blocking OwnedFd owned exclusively by this AsyncFd.
+    let async_fd = unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(owned, tokio::io::Interest::READABLE)
+    }
+    .context("register PTY master with reactor")?;
 
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
@@ -2204,8 +2207,10 @@ where
                         break Ok(SessionOutcome::Exited(code));
                     }
                     Ok(HostMessage::WindowSizeAck) => {}
-                    Ok(HostMessage::AuthResult { .. }) | Ok(HostMessage::AuthResultV2 { .. }) => {
-                        tracing::warn!("Unexpected auth result during shell session");
+                    Ok(HostMessage::AuthResult { .. })
+                    | Ok(HostMessage::AuthResultV2 { .. })
+                    | Ok(HostMessage::PqAuthServerHello(_)) => {
+                        tracing::warn!("Unexpected auth message during shell session");
                     }
                     Ok(HostMessage::Attention { session_id, title, host_name, .. }) => {
                         // `HOP_NOTIFY=off` silences relayed attention events on this client.
