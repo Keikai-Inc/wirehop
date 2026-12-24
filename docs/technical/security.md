@@ -809,10 +809,15 @@ investigation — privsep neither helps nor hurts it). The worker starting befor
 the network is up is the same race as today.
 
 **8.10 — Argument / path injection into the monitor.** Every `SpawnSession`
-argument is validated (`validate_username`, allowlisted command classes, no
-shell interpolation — exec argv directly, never `sh -c` on attacker strings).
-`CreateTun`/`BindPrivPort` take only typed `Ipv4Addr`/`u16` with range checks.
-The monitor never reflects worker-supplied paths into privileged exec.
+request MUST carry a bound regular username (`username: Some(user)` validated
+by `validate_username` + `validate_spawn_user`, refusing `None` and system/service
+accounts) AND an `argv` matching one of the exact OS user-switch forms
+(`login -fp <user>` optionally followed by `/usr/bin/sandbox-exec -p <profile>
+<abs-shell> -l` on macOS; `su - <user>` or `<current_exe> __sandbox-shell
+--policy <json> -- su - <user>` on Linux). Bare shells and mismatched users are
+rejected so the root monitor can never spawn a root session. `CreateTun`/
+`BindPrivPort` take only typed `Ipv4Addr`/`u16` with range checks. The monitor
+never reflects worker-supplied paths into privileged exec.
 
 **8.11 — `_hop` compromise blast radius.** If the worker is popped (T1), the
 attacker is `_hop`: they can act as **this node's identity** on the warren

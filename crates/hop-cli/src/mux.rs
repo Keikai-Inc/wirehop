@@ -390,6 +390,9 @@ pub async fn dial_initial(
 /// pooled connection to the host before dialing. The initial-connect loop sets
 /// it after an attempt that got a connection but no answer to the session
 /// request — the signature of a pooled connection whose path is dead.
+/// Redeeming an invite also always forces a fresh connection: the host only
+/// accepts `AuthResponse` on the first stream of a new QUIC connection, never
+/// on a multiplexed stream of an already-authenticated pooled connection.
 pub async fn dial_initial_with(
     config_dir: &Path,
     plan: &ConnectPlan,
@@ -398,7 +401,8 @@ pub async fn dial_initial_with(
     tokio::net::unix::OwnedWriteHalf,
     tokio::net::unix::OwnedReadHalf,
 )> {
-    open_agent_stream(config_dir, &plan.host_id, plan.relay_str(), evict_first).await
+    let evict = evict_first || matches!(plan.auth, AuthStep::Invite { .. });
+    open_agent_stream(config_dir, &plan.host_id, plan.relay_str(), evict).await
 }
 
 /// After the dial is up, run any one-shot auth and send the session request.

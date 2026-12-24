@@ -244,9 +244,11 @@ fn acquire_session_pty(
     // Through the monitor when the worker cannot become the user itself (a
     // dropped worker) — and always when the monitor keeps session PTYs across
     // worker restarts, so a root worker's shells (containers, embedded
-    // installs without a `hop` user) survive a worker restart too.
+    // installs without a `hop` user) survive a worker restart too. Never
+    // delegate an unbound (`username: None`) session to the root monitor.
     let via_monitor = crate::privsep::is_privsep_worker()
-        && ((username.is_some() && !crate::unix_user::is_running_as_root())
+        && username.is_some()
+        && (!crate::unix_user::is_running_as_root()
             || crate::privsep::monitor_has_cap(crate::privsep::CAP_ADOPT_SESSIONS));
 
     if via_monitor {
@@ -557,34 +559,45 @@ enum AttachOutcome {
 }
 
 /// Validate that the daemon can safely serve this peer.
-/// When running as root, a bound username is required to drop privileges.
-/// Used by shell, exec, and transfer sessions.
+/// When running as root or as a privsep worker (whose monitor is root and whose
+/// own account is an unprivileged service user like `_hop`), a bound username is
+/// required to drop privileges. Used by shell, exec, tunnel, and transfer sessions.
 pub fn check_shell_security(username: Option<&str>) -> Result<()> {
     #[cfg(unix)]
     {
-        use crate::unix_user;
+        check_shell_security_inner(
+            username,
+            crate::unix_user::is_running_as_root(),
+            crate::privsep::is_privsep_worker(),
+        )?;
+    }
+    Ok(())
+}
 
-        let is_root = unix_user::is_running_as_root();
+#[cfg(unix)]
+fn check_shell_security_inner(
+    username: Option<&str>,
+    is_root: bool,
+    is_privsep_worker: bool,
+) -> Result<()> {
+    if (is_root || is_privsep_worker) && username.is_none() {
+        bail!(
+            "hop host is running as root (or privsep worker) but this peer has no bound username — \
+             refusing to grant a root/service shell. Re-invite this peer with \
+             `hop invite --user <username>` to bind them to a specific account."
+        );
+    }
 
-        if is_root && username.is_none() {
+    if let Some(name) = username {
+        crate::unix_user::validate_username(name)?;
+
+        // A non-root daemon can't switch users — except the privsep worker,
+        // which delegates the setuid spawn to its root monitor (SpawnSession).
+        if !is_root && !is_privsep_worker {
             bail!(
-                "hop host is running as root but this peer has no bound username — \
-                 refusing to grant a root shell. Re-invite this peer with \
-                 `hop invite --user <username>` to bind them to a specific account."
+                "peer is bound to user '{name}' but hop host is not running as root — \
+                 restart with `sudo hop host` to enable per-user shell sessions."
             );
-        }
-
-        if let Some(name) = username {
-            unix_user::validate_username(name)?;
-
-            // A non-root daemon can't switch users — except the privsep worker,
-            // which delegates the setuid spawn to its root monitor (SpawnSession).
-            if !is_root && !crate::privsep::is_privsep_worker() {
-                bail!(
-                    "peer is bound to user '{name}' but hop host is not running as root — \
-                     restart with `sudo hop host` to enable per-user shell sessions."
-                );
-            }
         }
     }
     Ok(())
@@ -2385,33 +2398,7 @@ pub async fn host_exec_session(
         .detail(command.chars().take(200).collect::<String>()),
     );
     // --- Pre-spawn security checks (same as shell) ---
-    #[cfg(unix)]
-    {
-        use crate::unix_user;
-
-        let is_root = unix_user::is_running_as_root();
-
-        if is_root && username.is_none() {
-            bail!(
-                "hop host is running as root but this peer has no bound username — \
-                 refusing to execute command. Re-invite this peer with \
-                 `hop invite --user <username>` to bind them to a specific account."
-            );
-        }
-
-        if let Some(name) = username {
-            unix_user::validate_username(name)?;
-
-            // A non-root daemon can't switch users — except the privsep worker,
-            // which delegates the setuid exec to its root monitor (SpawnExec).
-            if !is_root && !crate::privsep::is_privsep_worker() {
-                bail!(
-                    "peer is bound to user '{name}' but hop host is not running as root — \
-                     restart with `sudo hop host` to enable per-user sessions."
-                );
-            }
-        }
-    }
+    check_shell_security(username)?;
 
     // Acquire the exec child's I/O — locally, or (unprivileged worker + bound
     // user) via the privsep monitor (`SpawnExec`), which returns the three pipe
@@ -2901,6 +2888,24 @@ mod input_replay_tests {
         assert!(s.contains("\x1b]777;notify;WireHop;claude: fix build on gpu-box wants attention\x07"));
         let b = attention_notification_bytes(None, None, "abcdef0123456789");
         assert!(String::from_utf8(b).unwrap().contains("session abcdef01 on a host wants attention"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_shell_security_refuses_unbound_privsep_worker_and_root() {
+        // Root daemon without bound username -> refused.
+        assert!(check_shell_security_inner(None, true, false).is_err());
+        // Dropped privsep worker without bound username -> refused (otherwise
+        // SpawnSession routes to the root monitor with username=None, or exec
+        // runs as the `_hop` service user).
+        assert!(check_shell_security_inner(None, false, true).is_err());
+        // Root privsep worker without bound username -> refused.
+        assert!(check_shell_security_inner(None, true, true).is_err());
+        // Unprivileged standalone user daemon without bound username -> allowed.
+        assert!(check_shell_security_inner(None, false, false).is_ok());
+        // Explicit `root` username is always refused.
+        assert!(check_shell_security_inner(Some("root"), false, true).is_err());
+        assert!(check_shell_security_inner(Some("root"), true, false).is_err());
     }
 
 }

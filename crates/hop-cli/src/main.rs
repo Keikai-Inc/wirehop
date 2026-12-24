@@ -1299,9 +1299,9 @@ async fn cmd_host(secret_key: iroh::SecretKey, config_dir: &std::path::Path, qui
         });
     }
 
-    // Warn about legacy peers with no bound username when running as root
+    // Warn about legacy peers with no bound username when running as root or privsep worker
     #[cfg(unix)]
-    if hop_core::unix_user::is_running_as_root() {
+    if hop_core::unix_user::is_running_as_root() || hop_core::privsep::is_privsep_worker() {
         let peers = PeersStore::load(config_dir)?;
         let unbound: Vec<_> = peers
             .peers
@@ -1327,10 +1327,12 @@ async fn cmd_host(secret_key: iroh::SecretKey, config_dir: &std::path::Path, qui
         if peers.peers.is_empty() && !creator_invite_path.exists() {
             let relay_url_str = relay_url.as_ref().map(|u| u.to_string());
 
-            // Bind the creator invite to a username so the shell guard
-            // doesn't reject it when hop is running as root.
+            // Bind the creator invite to a regular username so the shell guard
+            // doesn't reject it when hop runs as root or a dropped privsep worker.
             #[cfg(unix)]
-            let creator_username = if hop_core::unix_user::is_running_as_root() {
+            let creator_username = if hop_core::unix_user::is_running_as_root()
+                || hop_core::privsep::is_privsep_worker()
+            {
                 let u = hop_core::unix_user::default_creator_username();
                 if u.is_none() {
                     eprintln!(

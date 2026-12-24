@@ -490,33 +490,72 @@ pub fn monitor_bind_priv_port(addr: [u8; 4], port: u16) -> Result<OwnedFd> {
     Ok(OwnedFd::from(sock))
 }
 
-/// Validate a `SpawnSession` before the monitor performs it. `argv[0]` must be
-/// an absolute path to an allowlisted privileged session launcher (`login`/`su`)
-/// or a plain shell — never an arbitrary worker-chosen binary — and `username`,
-/// if present, must be a well-formed account name. This is the receiver-side
-/// boundary (§9): the worker is unprivileged, so the monitor, not the worker,
-/// decides what may be spawned as root.
+/// Validate a `SpawnSession` before the monitor performs it.
+///
+/// The monitor runs as root, so every `SpawnSession` MUST carry a bound regular
+/// user account (`username: Some(user)` passing both [`validate_username`] and
+/// [`validate_spawn_user`]) AND an `argv` that actually invokes the OS user
+/// switcher (`login -fp <user>` on macOS, `su - <user>` or `<hop> __sandbox-shell
+/// ... -- su - <user>` on Linux) for that exact user. Allowing `username: None`
+/// or an arbitrary absolute path would spawn a root shell directly inside the
+/// monitor. This is the receiver-side boundary (§9): the worker is unprivileged,
+/// so the monitor, not the worker, decides what may be spawned as root.
 fn validate_spawn_session(argv: &[String], username: Option<&str>) -> Result<()> {
-    let bin = argv.first().context("SpawnSession: empty argv")?;
-    // Allowlist the launcher. The privileged forms are exactly the user-switch
-    // helpers the worker builds in `sandbox`; everything else must be an
-    // absolute-path shell (session-as-self needs no setuid but still routes here
-    // under a dropped worker). Reject relative paths (PATH-search ambiguity).
-    let base = std::path::Path::new(bin)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let is_switcher = matches!(base, "login" | "su");
+    let user = username.context(
+        "SpawnSession: refusing session without a bound username (privsep monitor runs as root)",
+    )?;
     anyhow::ensure!(
-        bin.starts_with('/') || is_switcher,
-        "SpawnSession: refusing non-absolute launcher {bin:?}"
+        crate::unix_user::validate_username(user).is_ok(),
+        "SpawnSession: invalid username {user:?}"
     );
-    if let Some(user) = username {
+    validate_spawn_user(user)?;
+    let exe = std::env::current_exe().ok();
+    validate_spawn_session_argv(argv, user, exe.as_deref())
+}
+
+/// Pure `argv` shape check for `SpawnSession`, factored out for unit testing.
+/// Ensures the command the root monitor executes actually switches to `user`
+/// using one of the exact launcher shapes produced by `sandbox::sandboxed_shell`.
+fn validate_spawn_session_argv(
+    argv: &[String],
+    user: &str,
+    current_exe: Option<&std::path::Path>,
+) -> Result<()> {
+    let bin = argv.first().context("SpawnSession: empty argv")?;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = current_exe;
+        let is_login = matches!(bin.as_str(), "login" | "/usr/bin/login");
+        let plain_ok = is_login && argv.len() == 3 && argv[1] == "-fp" && argv[2] == user;
+        let sandboxed_ok = is_login
+            && argv.len() == 8
+            && argv[1] == "-fp"
+            && argv[2] == user
+            && argv[3] == "/usr/bin/sandbox-exec"
+            && argv[4] == "-p"
+            && argv[6].starts_with('/')
+            && argv[7] == "-l";
         anyhow::ensure!(
-            crate::unix_user::validate_username(user).is_ok(),
-            "SpawnSession: invalid username {user:?}"
+            plain_ok || sandboxed_ok,
+            "SpawnSession: refusing argv that does not invoke `login -fp {user}` (got {bin:?})"
         );
-        validate_spawn_user(user)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let is_su = matches!(bin.as_str(), "su" | "/bin/su" | "/usr/bin/su");
+        let plain_ok = is_su && argv.len() == 3 && argv[1] == "-" && argv[2] == user;
+        let sandboxed_ok = current_exe.is_some_and(|exe| std::path::Path::new(bin) == exe)
+            && argv.len() == 8
+            && argv[1] == "__sandbox-shell"
+            && argv[2] == "--policy"
+            && argv[4] == "--"
+            && argv[5] == "su"
+            && argv[6] == "-"
+            && argv[7] == user;
+        anyhow::ensure!(
+            plain_ok || sandboxed_ok,
+            "SpawnSession: refusing argv that does not invoke `su - {user}` (got {bin:?})"
+        );
     }
     Ok(())
 }
@@ -2003,33 +2042,70 @@ mod tests {
         assert!(validate_bind_priv_port([8, 8, 8, 8], 53).is_err()); // non-vIP, non-loopback
     }
 
-    /// SpawnSession only accepts an absolute-path launcher or the `login`/`su`
-    /// user-switch helpers, and a well-formed username — the worker can't make
-    /// the monitor run an arbitrary binary as root.
+    /// SpawnSession only accepts a bound regular user AND an argv that invokes
+    /// the OS user-switch helper for that exact user — the worker can't make the
+    /// monitor spawn a root shell (via `username: None` or a bare `/bin/sh`).
     #[test]
     fn spawn_session_validation() {
-        let ok = |argv: &[&str], user: Option<&str>| {
-            validate_spawn_session(
-                &argv.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                user,
-            )
-            .is_ok()
-        };
-        // Launcher allowlist (username None skips the account-existence check, so
-        // these isolate the argv[0] boundary). login/su by basename are allowed
-        // (the privileged switch helpers); an absolute-path shell is allowed
-        // (session-as-self under a dropped worker).
-        assert!(ok(&["login", "-fpq", "x", "/bin/zsh"], None));
-        assert!(ok(&["/usr/bin/su", "-", "x"], None));
-        assert!(ok(&["/bin/bash", "-l"], None));
-        // A relative, non-allowlisted launcher is refused (PATH-search ambiguity).
-        assert!(!ok(&["bash"], None));
-        assert!(!ok(&["evil", "--root"], None));
-        // Empty argv is refused.
-        assert!(!ok(&[], None));
-        // A malformed username is refused (fails the format check) even with an
-        // allowlisted launcher.
-        assert!(!ok(&["login", "-fpq", "bad user!"], Some("bad user!")));
+        let to_vec = |argv: &[&str]| argv.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let exe = std::path::Path::new("/usr/local/bin/hop");
+
+        // username: None is ALWAYS refused — monitor runs as root.
+        assert!(validate_spawn_session(&to_vec(&["/bin/bash", "-l"]), None).is_err());
+        assert!(validate_spawn_session(&to_vec(&["login", "-fp", "alice"]), None).is_err());
+        assert!(validate_spawn_session(&to_vec(&["su", "-", "alice"]), None).is_err());
+        assert!(validate_spawn_session(&to_vec(&[]), None).is_err());
+
+        // Malformed / root usernames are refused.
+        assert!(validate_spawn_session(&to_vec(&["login", "-fp", "bad user!"]), Some("bad user!")).is_err());
+        assert!(validate_spawn_session(&to_vec(&["login", "-fp", "root"]), Some("root")).is_err());
+
+        // Pure argv boundary: bare shells, relative launchers, extra args, and
+        // mismatched usernames are all refused.
+        assert!(validate_spawn_session_argv(&to_vec(&[]), "alice", Some(exe)).is_err());
+        assert!(validate_spawn_session_argv(&to_vec(&["/bin/bash", "-l"]), "alice", Some(exe)).is_err());
+        assert!(validate_spawn_session_argv(&to_vec(&["/bin/sh", "-c", "id"]), "alice", Some(exe)).is_err());
+        assert!(validate_spawn_session_argv(&to_vec(&["bash"]), "alice", Some(exe)).is_err());
+        assert!(validate_spawn_session_argv(&to_vec(&["evil", "--root"]), "alice", Some(exe)).is_err());
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(validate_spawn_session_argv(&to_vec(&["login", "-fp", "alice"]), "alice", Some(exe)).is_ok());
+            assert!(validate_spawn_session_argv(&to_vec(&["/usr/bin/login", "-fp", "alice"]), "alice", Some(exe)).is_ok());
+            assert!(validate_spawn_session_argv(
+                &to_vec(&["login", "-fp", "alice", "/usr/bin/sandbox-exec", "-p", "(version 1)", "/bin/zsh", "-l"]),
+                "alice",
+                Some(exe),
+            ).is_ok());
+            // Mismatched user or arbitrary command under login is refused.
+            assert!(validate_spawn_session_argv(&to_vec(&["login", "-fp", "root"]), "alice", Some(exe)).is_err());
+            assert!(validate_spawn_session_argv(&to_vec(&["login", "-fp", "bob"]), "alice", Some(exe)).is_err());
+            assert!(validate_spawn_session_argv(&to_vec(&["login", "-fp", "alice", "/bin/sh"]), "alice", Some(exe)).is_err());
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(validate_spawn_session_argv(&to_vec(&["su", "-", "alice"]), "alice", Some(exe)).is_ok());
+            assert!(validate_spawn_session_argv(&to_vec(&["/usr/bin/su", "-", "alice"]), "alice", Some(exe)).is_ok());
+            assert!(validate_spawn_session_argv(
+                &to_vec(&["/usr/local/bin/hop", "__sandbox-shell", "--policy", "{}", "--", "su", "-", "alice"]),
+                "alice",
+                Some(exe),
+            ).is_ok());
+            // Mismatched user, wrong exe, or arbitrary command is refused.
+            assert!(validate_spawn_session_argv(&to_vec(&["su", "-", "root"]), "alice", Some(exe)).is_err());
+            assert!(validate_spawn_session_argv(&to_vec(&["su", "-", "bob"]), "alice", Some(exe)).is_err());
+            assert!(validate_spawn_session_argv(
+                &to_vec(&["/tmp/evil", "__sandbox-shell", "--policy", "{}", "--", "su", "-", "alice"]),
+                "alice",
+                Some(exe),
+            ).is_err());
+            assert!(validate_spawn_session_argv(
+                &to_vec(&["/usr/local/bin/hop", "__sandbox-shell", "--policy", "{}", "--", "/bin/sh", "-l", "alice"]),
+                "alice",
+                Some(exe),
+            ).is_err());
+        }
     }
 
     /// Control messages frame + round-trip over the stream socketpair.

@@ -165,6 +165,26 @@ pub fn read_namespace(config_dir: &Path) -> Option<String> {
         .map(|meta| meta.namespace.to_string())
 }
 
+/// Default Unix username for a warren founder's own netdoc peer entry.
+///
+/// A root daemon or dropped privsep worker (`_hop`/`hop`) picks the host's
+/// default regular human account (`SUDO_USER` or first UID >= `MIN_REGULAR_UID`);
+/// an unprivileged user-run daemon uses its own username. Never returns `"root"`.
+fn founder_default_username() -> Option<String> {
+    #[cfg(unix)]
+    {
+        if crate::unix_user::is_running_as_root() || crate::privsep::is_privsep_worker() {
+            crate::unix_user::default_creator_username()
+        } else {
+            crate::unix_user::current_username().filter(|u| u != "root")
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Extract the namespace id a warren ticket points at, *without* joining or
 /// importing it. Lets the consume path detect a multi-warren conflict in the
 /// unprivileged user context before any daemon restart.
@@ -2377,7 +2397,7 @@ impl NetDoc {
                 name: crate::invite::system_hostname().unwrap_or_else(|| "self".to_string()),
                 authorized_at: now_timestamp(),
                 last_seen: None,
-                username: None,
+                username: founder_default_username(),
                 role: crate::config::PeerRole::Creator,
                 role_name: Some("admin".to_string()),
                 // The founder vouches its own doc author, so its self-owned
@@ -2431,11 +2451,20 @@ impl NetDoc {
                 me.site_id = Some(id);
                 changed = true;
             }
+            // Heal a founder entry that predates username binding (e.g. created
+            // with `username: None`), so warren peers authorize the founder as a
+            // regular Unix account rather than hitting the unbound-user guard.
+            if me.username.is_none()
+                && let Some(u) = founder_default_username()
+            {
+                me.username = Some(u);
+                changed = true;
+            }
             if changed {
                 if let Err(e) = self.put_peer(&me).await {
                     tracing::warn!("vpn: founder roster self-heal failed: {e:#}");
                 } else {
-                    tracing::info!("vpn: refreshed founder's own roster entry (self_doc + vpn_endpoint + site_id)");
+                    tracing::info!("vpn: refreshed founder's own roster entry (self_doc + vpn_endpoint + site_id + username)");
                 }
             }
         }
