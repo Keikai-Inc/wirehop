@@ -241,6 +241,12 @@ jobs:
     # a tag push alone cannot reach the certs.
     environment: release
     strategy:
+      # One macOS slice at a time. This account gets one hosted macOS runner at
+      # a time (2026-12-29): with both slices queued at once, the second waited
+      # for a runner until GitHub cancelled it ("not acquired by Runner of type
+      # hosted even after multiple attempts"), and publish never ran. Serial
+      # costs ~10 min; it beats re-pushing the tag until both land.
+      max-parallel: 1
       matrix:
         arch: [arm64, x86_64]
     steps:
