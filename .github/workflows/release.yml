@@ -231,12 +231,14 @@ jobs:
   macos:
     # Never on the private mirror; see ci.yml for why. macOS bills at 10x.
     if: github.repository != 'thedracle/hop'
-    # Each slice builds on its own hardware pool: arm64 on macos-15 (Apple
-    # Silicon), x86_64 on macos-15-intel. With both on macos-15, the scarce
-    # Apple Silicon pool usually gave a runner to only one of them, and GitHub
-    # cancelled the other after 15 min unassigned ("not acquired by Runner of
-    # type hosted even after multiple attempts"), so publish never ran
-    # (2026-12-29, four v0.9.45 attempts). (GitHub retired macos-14.)
+    # Both slices build on macos-15-intel: arm64 cross-compiles (rustup installs
+    # both targets; Xcode's clang targets either). On 2026-12-29 GitHub's Apple
+    # Silicon pool (macos-15) left every v0.9.45 release job queued until GitHub
+    # cancelled it after 15 min ("not acquired by Runner of type hosted even
+    # after multiple attempts"), so publish never ran; the Intel pool assigned a
+    # runner at once. The verify step (spctl on the .pkg) is arch-independent.
+    # The runner is per slice, so either can move back to macos-15 later.
+    # (GitHub retired macos-14.)
     runs-on: ${{ matrix.runner }}
     # Secrets are scoped to this environment. Configure it in repo Settings →
     # Environments → "release" with a REQUIRED REVIEWER (you): the job then
@@ -248,7 +250,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-15
+            runner: macos-15-intel
           - arch: x86_64
             runner: macos-15-intel
     steps:
