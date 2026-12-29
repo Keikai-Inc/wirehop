@@ -46,11 +46,29 @@ impl RpcActor {
     pub(crate) async fn run(mut self) {
         while let Some(msg) = self.recv.recv().await {
             tracing::trace!("handle rpc request: {msg:?}");
-            self.handle(msg).await;
+            // hop patch: dispatch each RPC concurrently rather than awaiting it
+            // inline inside this single loop. All handlers only read `Arc<Engine>`
+            // (`&self`), so awaiting `StartSync` / `Share` / `Leave` / `Set` inline
+            // caused head-of-line blocking where one slow LiveActor/gossip/blob
+            // call froze every local read (`Get`, `GetExact`, `Status`) across
+            // the entire node.
+            let handler = RpcHandler {
+                engine: self.engine.clone(),
+            };
+            task::spawn(async move {
+                handler.handle(msg).await;
+            });
         }
     }
+}
 
-    pub(crate) async fn handle(&mut self, msg: DocsMessage) {
+/// Stateless per-request dispatcher holding a cloned `Arc<Engine>`.
+struct RpcHandler {
+    engine: Arc<Engine>,
+}
+
+impl RpcHandler {
+    pub(crate) async fn handle(&self, msg: DocsMessage) {
         match msg {
             DocsMessage::Open(open) => {
                 let WithChannels { tx, inner, .. } = open;
@@ -226,7 +244,7 @@ impl RpcActor {
     }
 }
 
-impl std::ops::Deref for RpcActor {
+impl std::ops::Deref for RpcHandler {
     type Target = Engine;
 
     fn deref(&self) -> &Self::Target {
@@ -234,7 +252,7 @@ impl std::ops::Deref for RpcActor {
     }
 }
 
-impl RpcActor {
+impl RpcHandler {
     pub(super) async fn author_create(
         &self,
         _req: AuthorCreateRequest,

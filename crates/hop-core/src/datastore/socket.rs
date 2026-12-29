@@ -178,6 +178,40 @@ pub async fn spawn_listener(
     Ok(wrapper)
 }
 
+/// Maximum time a daemon-socket request will wait on `netdoc` before returning
+/// an error or replying without blocking the operator CLI.
+const NETDOC_SOCKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether an `AdminRequest` arriving on `daemon.sock` must be followed by
+/// `propagate_admin_mutation`. Before, every admin request propagated, so with a
+/// stalled netdoc even `hop id` or `hop sessions` hung. Read-only and
+/// purely local requests are listed here and skip it; everything else keeps
+/// propagating, so a mutation nobody thought to list still reaches the warren.
+/// Prune and readmit write the doc themselves and were always excluded.
+pub(crate) fn admin_request_mutates_netdoc(req: &crate::proto::AdminRequest) -> bool {
+    use crate::proto::AdminRequest;
+    !matches!(
+        req,
+        AdminRequest::HostIdentity
+            | AdminRequest::ListPeers
+            | AdminRequest::Status
+            | AdminRequest::ListFleet { .. }
+            | AdminRequest::ListRoles
+            | AdminRequest::ListInvites
+            | AdminRequest::ListSessions
+            | AdminRequest::CheckpointSessions
+            | AdminRequest::RestoreSessions { .. }
+            | AdminRequest::CreateInvite { .. }
+            | AdminRequest::CreateInviteFull { .. }
+            | AdminRequest::CreateFleetInvite { .. }
+            | AdminRequest::CreateAggregateInvite { .. }
+            | AdminRequest::RevokeInvite { .. }
+            | AdminRequest::PushMetrics { .. }
+            | AdminRequest::PruneMembers { .. }
+            | AdminRequest::ReadmitPeer { .. }
+    )
+}
+
 async fn handle_connection(
     mut stream: tokio::net::UnixStream,
     ds: Datastore,
@@ -204,8 +238,14 @@ async fn handle_connection(
 
         // Local self-admin (G26): a mutating admin op via this socket must propagate
         // to the warren just like the network admin path. Capture the bits we need
-        // BEFORE `req` is moved into the blocking dispatch.
-        let is_admin = matches!(req, DsRequest::Admin(_));
+        // BEFORE `req` is moved into the blocking dispatch. Read-only admin ops
+        // (HostIdentity, ListSessions, ListPeers, Status, etc.) must NOT trigger
+        // netdoc propagation so a stalled netdoc actor never freezes `hop id` or
+        // `hop sessions`.
+        let should_propagate = match &req {
+            DsRequest::Admin(a) => admin_request_mutates_netdoc(a),
+            _ => false,
+        };
         let (admin_revoke_id, admin_upsert_id) = match &req {
             DsRequest::Admin(a) => (
                 crate::admin::removed_peer_full_id(&config_dir, a),
@@ -281,16 +321,32 @@ async fn handle_connection(
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    let members = if dry_run {
-                        nd.stale_members(older, now)
-                            .await
-                            .into_iter()
-                            .map(|(id, name, _age)| (id, name))
-                            .collect()
-                    } else {
-                        nd.prune_stale_members(&config_dir, older, now).await
-                    };
-                    DsResponse::Admin(Box::new(crate::proto::AdminResponse::Pruned { members }))
+                    let res = tokio::time::timeout(NETDOC_SOCKET_TIMEOUT, async {
+                        if dry_run {
+                            nd.stale_members(older, now)
+                                .await
+                                .into_iter()
+                                .map(|(id, name, _age)| (id, name))
+                                .collect()
+                        } else {
+                            nd.prune_stale_members(&config_dir, older, now).await
+                        }
+                    })
+                    .await;
+                    match res {
+                        Ok(members) => {
+                            DsResponse::Admin(Box::new(crate::proto::AdminResponse::Pruned { members }))
+                        }
+                        Err(_) => {
+                            crate::health::note_netdoc_timeout("daemon.sock prune timed out");
+                            DsResponse::Admin(Box::new(crate::proto::AdminResponse::Error {
+                                message: format!(
+                                    "netdoc timed out after {}s during prune (try `hop status` or `hop recover`)",
+                                    NETDOC_SOCKET_TIMEOUT.as_secs()
+                                ),
+                            }))
+                        }
+                    }
                 }
                 None => DsResponse::Admin(Box::new(crate::proto::AdminResponse::Error {
                     message: "warren not active (no netdoc) — cannot prune".to_string(),
@@ -298,17 +354,31 @@ async fn handle_connection(
             }
         } else if let Some(prefix) = readmit.as_deref() {
             match netdoc.get() {
-                Some(nd) => match nd.readmit_member(&config_dir, prefix).await {
-                    Ok((node_id, name)) => {
+                Some(nd) => match tokio::time::timeout(
+                    NETDOC_SOCKET_TIMEOUT,
+                    nd.readmit_member(&config_dir, prefix),
+                )
+                .await
+                {
+                    Ok(Ok((node_id, name))) => {
                         crate::admin::log_admin_action(&config_dir, "readmit_peer", &node_id);
                         DsResponse::Admin(Box::new(crate::proto::AdminResponse::PeerReadmitted {
                             node_id,
                             name,
                         }))
                     }
-                    Err(e) => DsResponse::Admin(Box::new(crate::proto::AdminResponse::Error {
+                    Ok(Err(e)) => DsResponse::Admin(Box::new(crate::proto::AdminResponse::Error {
                         message: format!("{e:#}"),
                     })),
+                    Err(_) => {
+                        crate::health::note_netdoc_timeout("daemon.sock readmit timed out");
+                        DsResponse::Admin(Box::new(crate::proto::AdminResponse::Error {
+                            message: format!(
+                                "netdoc timed out after {}s during readmit (try `hop status` or `hop recover`)",
+                                NETDOC_SOCKET_TIMEOUT.as_secs()
+                            ),
+                        }))
+                    }
                 },
                 None => DsResponse::Admin(Box::new(crate::proto::AdminResponse::Error {
                     message: "warren not active (no netdoc) — nothing to re-admit from".to_string(),
@@ -328,18 +398,25 @@ async fn handle_connection(
         // plus an explicit revoke for RemovePeer) so local admin reaches the warren —
         // the fix for "the sole admin node can't self-admin" (mux can't self-dial).
         // Prune self-propagates, so it's excluded.
-        if is_admin
-            && prune.is_none()
-            && readmit.is_none()
+        if should_propagate
             && !matches!(&resp, DsResponse::Admin(b) if matches!(b.as_ref(), crate::proto::AdminResponse::Error { .. }))
             && let Some(nd) = netdoc.get()
-        {
-            nd.propagate_admin_mutation(
-                &config_dir,
-                admin_revoke_id.as_deref(),
-                admin_upsert_id.as_deref(),
+            && tokio::time::timeout(
+                NETDOC_SOCKET_TIMEOUT,
+                nd.propagate_admin_mutation(
+                    &config_dir,
+                    admin_revoke_id.as_deref(),
+                    admin_upsert_id.as_deref(),
+                ),
             )
-            .await;
+            .await
+            .is_err()
+        {
+            crate::health::note_netdoc_timeout("daemon.sock propagate_admin_mutation timed out");
+            tracing::warn!(
+                "daemon.sock: netdoc propagation timed out after {}s; replying without blocking",
+                NETDOC_SOCKET_TIMEOUT.as_secs()
+            );
         }
 
         // Write response frame
@@ -701,5 +778,37 @@ mod tests {
         // Remove
         let resp = conn.request(&DsRequest::CronRemove { id: "j1".into() }).unwrap();
         assert!(matches!(resp, DsResponse::Bool(true)));
+    }
+
+    #[test]
+    fn read_only_admin_requests_do_not_trigger_netdoc_propagation() {
+        use crate::proto::AdminRequest;
+        // Read-only / local-only admin RPCs (like `hop id` and `hop sessions`)
+        // must never wait on netdoc propagation before answering over daemon.sock.
+        assert!(!admin_request_mutates_netdoc(&AdminRequest::HostIdentity));
+        assert!(!admin_request_mutates_netdoc(&AdminRequest::ListSessions));
+        assert!(!admin_request_mutates_netdoc(&AdminRequest::ListPeers));
+        assert!(!admin_request_mutates_netdoc(&AdminRequest::ListRoles));
+        assert!(!admin_request_mutates_netdoc(&AdminRequest::Status));
+        assert!(!admin_request_mutates_netdoc(&AdminRequest::ListFleet { tag_filter: None }));
+        assert!(!admin_request_mutates_netdoc(&AdminRequest::ListInvites));
+        assert!(!admin_request_mutates_netdoc(&AdminRequest::CheckpointSessions));
+        assert!(!admin_request_mutates_netdoc(&AdminRequest::RestoreSessions { dry_run: true }));
+
+        // Peer/role mutations MUST propagate to netdoc.
+        assert!(admin_request_mutates_netdoc(&AdminRequest::RemovePeer {
+            node_id_prefix: "deadbeef".into(),
+        }));
+        assert!(admin_request_mutates_netdoc(&AdminRequest::RenamePeer {
+            node_id_prefix: "deadbeef".into(),
+            name: "box".into(),
+        }));
+        assert!(admin_request_mutates_netdoc(&AdminRequest::SetPeerRole {
+            node_id_prefix: "deadbeef".into(),
+            role_name: "member".into(),
+        }));
+        assert!(admin_request_mutates_netdoc(&AdminRequest::DeleteRole {
+            name: "custom".into(),
+        }));
     }
 }

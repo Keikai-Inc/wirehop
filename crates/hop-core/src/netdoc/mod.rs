@@ -350,6 +350,13 @@ pub struct NetDoc {
     /// entries (see `refresh_admin_authors`), so a co-admin can't elevate itself
     /// — only the founder grants admin authority. Always contains the founder.
     admin_authors: std::sync::Mutex<std::collections::HashSet<AuthorId>>,
+    /// Last-known set of revoked node-ids, read from the doc by
+    /// [`refresh_revoked_cache`](Self::refresh_revoked_cache) and kept current by
+    /// every successful [`is_revoked`](Self::is_revoked), `revoke` and
+    /// `clear_revocation`. Auth falls back to it when a doc read times out, so a
+    /// stalled netdoc neither locks members out nor lets a revoked peer back in
+    /// (2026-12-28 incident). `None` until the first successful read.
+    revoked_cache: std::sync::RwLock<Option<std::collections::HashSet<String>>>,
     /// This host's OWN node-id (the founder/member's main identity), recorded when
     /// the VPN comes up. `reconcile` uses it to never revoke the host's own
     /// self-entry: on a non-federated (single-owner) namespace the founder's
@@ -551,6 +558,7 @@ impl NetDoc {
             entry_authors: std::sync::Mutex::new(std::collections::HashMap::new()),
             founder_author: std::sync::Mutex::new(None),
             admin_authors: std::sync::Mutex::new(std::collections::HashSet::new()),
+            revoked_cache: std::sync::RwLock::new(None),
             host_node_id: std::sync::Mutex::new(None),
         })
     }
@@ -1266,9 +1274,14 @@ impl NetDoc {
         // Best-effort: an unaddressable peer (no relay + no direct addr, e.g. in
         // hermetic tests) can make start_sync error; that must not fail the
         // daemon's resume. The keepalive retries, and the engine accepts incoming
-        // sync regardless.
-        if let Err(e) = self.doc.start_sync(peers).await {
-            tracing::debug!("netdoc: start_sync during resume failed (best-effort): {e:#}");
+        // sync regardless. Bounded so a stalled gossip/live actor never blocks.
+        match tokio::time::timeout(std::time::Duration::from_secs(10), self.doc.start_sync(peers)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("netdoc: start_sync during resume failed (best-effort): {e:#}"),
+            Err(_) => {
+                crate::health::note_netdoc_timeout("resume_sync start_sync timed out");
+                tracing::warn!("netdoc: start_sync during resume timed out after 10s");
+            }
         }
         Ok(n)
     }
@@ -1301,12 +1314,118 @@ impl NetDoc {
     pub fn spawn_admin_author_refresh(self: &std::sync::Arc<Self>, interval: std::time::Duration) {
         let me = std::sync::Arc::clone(self);
         tokio::spawn(async move {
+            let mut first = true;
             loop {
-                tokio::time::sleep(interval).await;
-                me.refresh_admin_authors().await;
+                // The first pass runs at once so auth has a revocation cache to
+                // fall back on from the start, not 20 s in.
+                if !std::mem::take(&mut first) {
+                    tokio::time::sleep(interval).await;
+                }
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    me.refresh_admin_authors(),
+                )
+                .await
+                .is_err()
+                {
+                    crate::health::note_netdoc_timeout("refresh_admin_authors timed out");
+                    tracing::warn!("netdoc: refresh_admin_authors timed out after 15s");
+                }
+                // After the admin set, so a co-admin's revocation validates.
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    me.refresh_revoked_cache(),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::debug!("netdoc: refreshing revocation cache failed: {e:#}"),
+                    Err(_) => {
+                        crate::health::note_netdoc_timeout("refresh_revoked_cache timed out");
+                        tracing::warn!("netdoc: refreshing revocation cache timed out after 5s");
+                    }
+                }
                 // Fast re-sync of imported member self-docs so the data plane
                 // converges in seconds (discovery resolves a stale ticket addr).
                 me.resync_member_self_docs().await;
+            }
+        });
+    }
+
+    /// Lightweight end-to-end liveness check of the netdoc stack. Two probes,
+    /// because the vendored `RpcActor` now serves requests concurrently and a
+    /// read no longer queues behind a stuck sync:
+    /// - `status` exercises `RpcActor` → `SyncHandle` → the `sync-actor` thread;
+    /// - `start_sync` with no peers round-trips the docs `LiveActor` (and, for an
+    ///   already-joined namespace, touches gossip not at all), which is the actor
+    ///   a stalled gossip connection wedged on 2026-12-28.
+    pub async fn check_liveness(&self) -> Result<()> {
+        let _state = self.doc.status().await.context("netdoc status probe")?;
+        self.doc
+            .start_sync(Vec::new())
+            .await
+            .context("netdoc live-actor probe")?;
+        Ok(())
+    }
+
+    /// Spawn a background liveness watchdog for the netdoc stack. Every 30 s
+    /// (override via `HOP_NETDOC_WATCHDOG_SECS`), it runs the bounded (15 s)
+    /// [`check_liveness`](Self::check_liveness) probes against the main doc. Results land in `crate::health` (`hop status`
+    /// / `hop doctor`). After 3 consecutive failures (~90 s of total actor
+    /// unresponsiveness), it requests a worker restart so persistent sessions
+    /// survive while a wedged netdoc actor recovers automatically without human
+    /// intervention (2026-12-28 incident).
+    pub fn spawn_liveness_watchdog(self: &std::sync::Arc<Self>) {
+        let every = std::env::var("HOP_NETDOC_WATCHDOG_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 5)
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(std::time::Duration::from_secs(30));
+        // Covers both probes; the live-actor one may legitimately spend up to 5 s
+        // in its own bounded gossip join.
+        const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+        const RESTART_AFTER: u32 = 3;
+        let me = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            let mut restarted = false;
+            loop {
+                tokio::time::sleep(every).await;
+                match tokio::time::timeout(PROBE_BUDGET, me.check_liveness()).await {
+                    Ok(Ok(())) => {
+                        restarted = false;
+                        crate::health::note_netdoc_ok();
+                    }
+                    Ok(Err(e)) => {
+                        let reason = format!("netdoc liveness probe failed: {e:#}");
+                        let streak = crate::health::note_netdoc_timeout(&reason);
+                        tracing::warn!("netdoc watchdog: {reason} ({streak} in a row)");
+                        if streak >= RESTART_AFTER && !restarted {
+                            tracing::error!(
+                                "netdoc watchdog: actor failed {streak} consecutive checks; restarting worker to recover"
+                            );
+                            restarted = crate::net::health::request_restart(
+                                "netdoc actor unresponsive for 3 consecutive health checks",
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        let reason = format!(
+                            "netdoc actor unresponsive (status probe timed out after {}s)",
+                            PROBE_BUDGET.as_secs()
+                        );
+                        let streak = crate::health::note_netdoc_timeout(&reason);
+                        tracing::warn!("netdoc watchdog: {reason} ({streak} in a row)");
+                        if streak >= RESTART_AFTER && !restarted {
+                            tracing::error!(
+                                "netdoc watchdog: actor unresponsive for {streak} consecutive checks; restarting worker to recover"
+                            );
+                            restarted = crate::net::health::request_restart(
+                                "netdoc actor unresponsive for 3 consecutive health checks",
+                            );
+                        }
+                    }
+                }
             }
         });
     }
@@ -2307,7 +2426,16 @@ impl NetDoc {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    me.refresh_vpn_peer_ips().await;
+                    if tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        me.refresh_vpn_peer_ips(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        crate::health::note_netdoc_timeout("refresh_vpn_peer_ips timed out");
+                        tracing::warn!("vpn: refresh_vpn_peer_ips timed out after 15s (keeping last-known-good)");
+                    }
                 }
             });
         }
@@ -2320,7 +2448,15 @@ impl NetDoc {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    me.ensure_content_synced().await;
+                    if tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        me.ensure_content_synced(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!("netdoc: ensure_content_synced timed out after 60s");
+                    }
                 }
             });
         }
@@ -2335,11 +2471,19 @@ impl NetDoc {
             tokio::spawn(async move {
                 loop {
                     notify.notified().await;
-                    me.refresh_vpn_peer_ips().await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        me.refresh_vpn_peer_ips(),
+                    )
+                    .await;
                     // An unauthenticated-ingress signal often means a peer's content
                     // hasn't synced — kick a content-heal so it converges now, not on
                     // the slow tick. Best-effort; no-op if nothing is missing.
-                    me.ensure_content_synced().await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        me.ensure_content_synced(),
+                    )
+                    .await;
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             });
@@ -2683,7 +2827,19 @@ impl NetDoc {
             };
             let Some(query) = crate::vpn::dns::parse_query(&buf[..n]) else { continue };
             let resolved: Option<std::net::IpAddr> = match query.name.strip_suffix(&suffix) {
-                Some(host) => self.resolve_magicdns(host).await,
+                Some(host) => match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.resolve_magicdns(host),
+                )
+                .await
+                {
+                    Ok(ip) => ip,
+                    Err(_) => {
+                        crate::health::note_netdoc_timeout("MagicDNS lookup timed out");
+                        tracing::warn!("vpn: MagicDNS lookup for {host} timed out after 2s");
+                        None
+                    }
+                },
                 None => None,
             };
             let resp = crate::vpn::dns::build_response(&query, resolved);
@@ -2846,7 +3002,21 @@ impl NetDoc {
                     continue;
                 }
                 _ = route_refresh.tick() => {
-                    let fresh = self.accepted_route_endpoints().await;
+                    // Bounded so a stalled netdoc actor never freezes the TUN
+                    // packet forwarder; keep the existing accepted_routes on timeout.
+                    let fresh = match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        self.accepted_route_endpoints(),
+                    )
+                    .await
+                    {
+                        Ok(f) => f,
+                        Err(_) => {
+                            crate::health::note_netdoc_timeout("vpn route_refresh timed out");
+                            tracing::warn!("vpn: route_refresh timed out after 5s; keeping cached routes");
+                            continue;
+                        }
+                    };
                     // Install newly-accepted CIDRs, withdraw routes no longer
                     // advertised. Both idempotent + collision-guarded.
                     for (cidr, _, _) in &fresh {
@@ -3354,11 +3524,21 @@ impl NetDoc {
         let sync_res = if addrs.is_empty() {
             "no-addrs"
         } else {
-            match doc.start_sync(addrs.clone()).await {
-                Ok(()) => "start_sync ok",
-                Err(e) => {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                doc.start_sync(addrs.clone()),
+            )
+            .await
+            {
+                Ok(Ok(())) => "start_sync ok",
+                Ok(Err(e)) => {
                     tracing::debug!("netdoc: start_sync self-doc for {short} failed (best-effort): {e:#}");
                     "start_sync FAILED"
+                }
+                Err(_) => {
+                    crate::health::note_netdoc_timeout("member_self_doc start_sync timed out");
+                    tracing::warn!("netdoc: start_sync self-doc for {short} timed out after 10s");
+                    "start_sync TIMEOUT"
                 }
             }
         };
@@ -3386,7 +3566,19 @@ impl NetDoc {
             .cloned()
             .collect();
         for (doc, addrs) in docs {
-            let _ = doc.start_sync(addrs).await;
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                doc.start_sync(addrs),
+            )
+            .await
+            .is_err()
+            {
+                crate::health::note_netdoc_timeout("resync_member_self_docs start_sync timed out");
+                tracing::warn!(
+                    "netdoc: resync_member_self_docs start_sync for {} timed out after 10s",
+                    doc.id().fmt_short()
+                );
+            }
         }
     }
 
@@ -3494,6 +3686,7 @@ impl NetDoc {
             .del(self.author, peer_key.into_bytes())
             .await
             .context("deleting peer entry on revoke")?;
+        self.note_revoked(node_id, true);
         self.invalidate_reach_cache().await;
         Ok(())
     }
@@ -3507,12 +3700,64 @@ impl NetDoc {
         // A content-empty entry is a CLEARED revocation (see `clear_revocation`),
         // i.e. a tombstone-over-the-tombstone — treat it as NOT revoked so an admin
         // can re-admit a previously-revoked node (e.g. heal a founder self-revoke).
-        match self.doc.get_one(query).await.context("get_one revocation")? {
-            Some(entry) => {
-                Ok(entry.content_len() > 0 && self.validate_entry(entry.key(), entry.author()))
+        let revoked = match self.doc.get_one(query).await.context("get_one revocation")? {
+            Some(entry) => entry.content_len() > 0 && self.validate_entry(entry.key(), entry.author()),
+            None => false,
+        };
+        self.note_revoked(node_id, revoked);
+        Ok(revoked)
+    }
+
+    /// The last-known revocation state of `node_id`, without touching the doc:
+    /// `None` when no revocation read has succeeded yet this process.
+    pub fn is_revoked_cached(&self, node_id: &str) -> Option<bool> {
+        self.revoked_cache
+            .read()
+            .ok()?
+            .as_ref()
+            .map(|set| set.contains(node_id))
+    }
+
+    /// Record one node's revocation state in the cache. A single read does not
+    /// make the cache authoritative for other nodes, so this only updates a cache
+    /// that a full [`refresh_revoked_cache`](Self::refresh_revoked_cache) seeded.
+    fn note_revoked(&self, node_id: &str, revoked: bool) {
+        if let Ok(mut g) = self.revoked_cache.write()
+            && let Some(set) = g.as_mut()
+        {
+            if revoked {
+                set.insert(node_id.to_string());
+            } else {
+                set.remove(node_id);
             }
-            None => Ok(false),
         }
+    }
+
+    /// Re-read every `revocation/` entry into the revoked cache. Called at
+    /// startup and on the 20 s admin-author tick; cheap (one prefix scan).
+    pub async fn refresh_revoked_cache(&self) -> Result<usize> {
+        let query = Query::single_latest_per_key()
+            .key_prefix(KEY_REVOCATION_PREFIX.as_bytes())
+            .build();
+        let stream = self.doc.get_many(query).await.context("get_many revocations")?;
+        let mut stream = std::pin::pin!(stream);
+        let mut set = std::collections::HashSet::new();
+        while let Some(entry) = stream.next().await {
+            let entry = entry.context("reading revocation entry")?;
+            // Same rule as `is_revoked`: an empty entry is a cleared revocation,
+            // and only an author-validated revocation counts.
+            if entry.content_len() == 0 || !self.validate_entry(entry.key(), entry.author()) {
+                continue;
+            }
+            if let Some(id) = entry.key().strip_prefix(KEY_REVOCATION_PREFIX.as_bytes()) {
+                set.insert(String::from_utf8_lossy(id).into_owned());
+            }
+        }
+        let n = set.len();
+        if let Ok(mut g) = self.revoked_cache.write() {
+            *g = Some(set);
+        }
+        Ok(n)
     }
 
     /// Clear a revocation (un-revoke): delete the `revocation/<id>` entry so
@@ -3524,6 +3769,7 @@ impl NetDoc {
             .del(self.author, key.into_bytes())
             .await
             .context("clearing revocation entry")?;
+        self.note_revoked(node_id, false);
         self.invalidate_reach_cache().await;
         Ok(())
     }
@@ -3653,7 +3899,24 @@ impl NetDoc {
         const DIAL: std::time::Duration = std::time::Duration::from_secs(10);
         let own = self.own_host_node_id();
         let mut targets = Vec::new();
-        for peer in self.list_peers().await.unwrap_or_default() {
+        let peers = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.list_peers(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                tracing::warn!("vpn probe: list_peers failed: {e:#}");
+                return (0, 0);
+            }
+            Err(_) => {
+                crate::health::note_netdoc_timeout("vpn_probe_round list_peers timed out");
+                tracing::warn!("vpn probe: list_peers timed out after 5s; skipping round");
+                return (0, 0);
+            }
+        };
+        for peer in peers {
             if own.as_deref() == Some(peer.node_id.as_str()) {
                 continue;
             }
@@ -4208,6 +4471,37 @@ mod tests {
         assert!(net.is_revoked("aaaa").await.unwrap());
         assert!(net.get_peer("aaaa").await.unwrap().is_none());
         assert_eq!(net.list_peers().await.unwrap().len(), 1);
+    }
+
+    /// Auth's fallback when a netdoc read stalls (2026-12-28): the cached
+    /// revocation set is unknown until a full refresh, then tracks revoke /
+    /// clear_revocation, and a refresh drops cleared revocations.
+    #[tokio::test]
+    async fn revoked_cache_tracks_revocations() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = test_endpoint().await;
+        let net = NetDoc::spawn(ep, dir.path(), Bootstrap::Create)
+            .await
+            .expect("spawn netdoc");
+
+        net.revoke("aaaa", "test", "2026-01-02T00:00:00Z").await.unwrap();
+        // No full read yet: the cache must not claim to know anyone's state.
+        assert_eq!(net.is_revoked_cached("aaaa"), None);
+        assert_eq!(net.is_revoked_cached("bbbb"), None);
+
+        assert_eq!(net.refresh_revoked_cache().await.unwrap(), 1);
+        assert_eq!(net.is_revoked_cached("aaaa"), Some(true));
+        assert_eq!(net.is_revoked_cached("bbbb"), Some(false));
+
+        net.revoke("bbbb", "test", "2026-01-02T00:00:00Z").await.unwrap();
+        assert_eq!(net.is_revoked_cached("bbbb"), Some(true));
+        net.clear_revocation("aaaa").await.unwrap();
+        assert_eq!(net.is_revoked_cached("aaaa"), Some(false));
+
+        // A cleared revocation is an empty entry; a refresh must not count it.
+        assert_eq!(net.refresh_revoked_cache().await.unwrap(), 1);
+        assert_eq!(net.is_revoked_cached("aaaa"), Some(false));
+        assert_eq!(net.is_revoked_cached("bbbb"), Some(true));
     }
 
     /// Root-cause regression for the e2e routing break: a member admitted with

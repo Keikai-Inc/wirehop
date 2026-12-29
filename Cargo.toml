@@ -127,6 +127,15 @@ noq-proto = { path = "vendor/noq-proto" }
 # Also hop's fix to MAX_TIMESTAMP_FUTURE_SHIFT (0.6 s, not 10 min: a ms value
 # compared with µs timestamps) plus refusal counters, in src/sync.rs.
 iroh-docs = { path = "vendor/iroh-docs" }
+# iroh-gossip 0.97.0 vendored + backports of the upstream 0.102.0 fixes (#185,
+# #186, #187, #195): the actor no longer awaits a stalled peer's send queue, a
+# full queue or a send/open past its deadline closes that connection so it is
+# redialed, and stream headers are read without parking the receive loop.
+# Upstream 0.97 let one connection that stayed QUIC-alive but stopped moving
+# data freeze the gossip actor, then iroh-docs' LiveActor and every doc read,
+# which wedged the netdoc on every warren node (2026-12-28 incident). See
+# docs/technical/iroh-fork.md.
+iroh-gossip = { path = "vendor/iroh-gossip" }
 
 [profile.release]
 # opt-level "s" optimizes for size (still keeps most speed opts, unlike "z").

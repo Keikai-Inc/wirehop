@@ -1197,4 +1197,52 @@ mod tests {
         sync.close(id).await?;
         Ok(())
     }
+
+    /// Regression test (2026-12-28 simultaneous netdoc wedge):
+    /// `Subscribers::send` must never await a full bounded subscriber channel
+    /// inside the single `sync-actor` OS thread, otherwise a lagging/stalled
+    /// `LiveActor` deadlocks the entire docs store.
+    #[tokio::test]
+    async fn full_subscriber_does_not_deadlock_sync_actor() -> anyhow::Result<()> {
+        let store = store::Store::memory();
+        let sync = SyncHandle::spawn(store, None, "nonblock".into());
+        let namespace = NamespaceSecret::new(&mut rand::rng());
+        let id = namespace.id();
+        let author = Author::new(&mut rand::rng());
+        let author_id = author.id();
+        sync.import_author(author).await?;
+        sync.import_namespace(namespace.into()).await?;
+        sync.open(id, Default::default()).await?;
+
+        // Bounded(1) subscriber whose receiver is intentionally never drained.
+        let (tx, _rx) = async_channel::bounded(1);
+        sync.subscribe(id, tx).await?;
+
+        let work = async {
+            for i in 0..32u32 {
+                let payload = format!("val-{i}");
+                let hash = Hash::new(payload.as_bytes());
+                sync.insert_local(
+                    id,
+                    author_id,
+                    Bytes::from(format!("k/{i}")),
+                    hash,
+                    payload.len() as u64,
+                )
+                .await?;
+            }
+            let got = sync
+                .get_exact(id, author_id, Bytes::from_static(b"k/31"), false)
+                .await?;
+            assert!(got.is_some());
+            Ok::<_, anyhow::Error>(())
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), work)
+            .await
+            .expect("sync-actor deadlocked on full subscriber channel")?;
+
+        sync.close(id).await?;
+        Ok(())
+    }
 }

@@ -78,8 +78,23 @@ impl Engine {
             Arc::new(move |hash: iroh_blobs::Hash| {
                 let blobs = blobs.clone();
                 Box::pin(async move {
-                    let blob_status = blobs.status(hash).await;
-                    entry_to_content_status(blob_status)
+                    // hop patch: bound blob status lookup so a stalled blob store
+                    // cannot wedge the single-threaded iroh-docs sync actor.
+                    match n0_future::time::timeout(
+                        n0_future::time::Duration::from_secs(5),
+                        blobs.status(hash),
+                    )
+                    .await
+                    {
+                        Ok(blob_status) => entry_to_content_status(blob_status),
+                        Err(_) => {
+                            tracing::warn!(
+                                hash = %hash.fmt_short(),
+                                "content_status_cb timed out after 5s; treating as Missing"
+                            );
+                            ContentStatus::Missing
+                        }
+                    }
                 })
             })
         };

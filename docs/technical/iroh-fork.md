@@ -53,15 +53,34 @@ and `iroh-relay` together. `iroh-docs`/`gossip`/`blobs` pull `iroh-base` and
 `iroh_base` versions and a `PublicKey` type mismatch. Cargo patches a whole git
 workspace, so all three move as a unit.
 
-## Vendored `iroh-docs` (0.97.0 + one backport + one fix)
+## Vendored `iroh-docs` (0.97.0 + backports + deadlock fixes)
 
-`vendor/iroh-docs` is a copy of the published `iroh-docs` 0.97.0 with two
-changes. The second, in `src/sync.rs`, is hop's own:
+`vendor/iroh-docs` is a copy of the published `iroh-docs` 0.97.0 with the
+following patches:
 
 | Change | Why |
 |---|---|
 | `MAX_TIMESTAMP_FUTURE_SHIFT` is ten minutes in **microseconds** | Entry timestamps and `system_time_now` are µs, but the constant was built with `as_millis`: 600 000 µs = 0.6 s, not the documented 10 min. An entry from a peer whose clock ran > 0.6 s ahead failed validation and was dropped silently — a gossiped update then waited for the next full re-sync (hop runs one every 5 min), or forever if the skew exceeded that |
 | `REJECTED_TOO_FAR_IN_FUTURE`, `REJECTED_MAX_LEAD_MICROS`, `REJECTED_LAST_AT_MICROS` | Counted in `validate_entry`; hop's `Health` carries them and `hop status` reports a `clock` problem while refusals are recent (a node > 10 min behind refuses everything newer; one ahead is refused by everyone) |
+| Concurrent `RpcActor` dispatch (`src/api/actor.rs`) | Upstream `RpcActor::run` awaited every RPC sequentially in one loop, so a stalled `StartSync` / `Share` / `Leave` / `Set` (blocked on `LiveActor` / gossip / blobs) head-of-line blocked every local read (`Get`, `GetExact`, `Status`) across the node (2026-12-28 incident). Handlers only read `Arc<Engine>`, so each RPC now spawns cleanly |
+| Non-blocking `Subscribers::send` (`src/sync.rs`) | Upstream awaited bounded subscriber channels (including `LiveActor`'s 1024-slot `replica_events_tx`) inline on the single `sync-actor` OS thread, creating an AB-BA deadlock whenever `LiveActor` stalled while calling back into `sync-actor`. Now uses `try_send`, dropping on `Full` and evicting only `Closed` subscribers |
+| Bounded gossip & blob awaits (`src/engine.rs`, `src/engine/live.rs`) | `content_status_cb` (`blobs.status`) and `LiveActor`'s `gossip.join` / `gossip.broadcast*` / `blobs.status` calls are each bounded to 5 s so a slow companion actor cannot wedge `sync-actor` or `LiveActor` |
+
+## Vendored `iroh-gossip` (0.97.0 + stalled-connection backports)
+
+`vendor/iroh-gossip` is a copy of the published `iroh-gossip` 0.97.0 with
+backports of the upstream 0.102.0 fixes (#185, #186, #187, #195). Together
+they stop one stalled connection from freezing the gossip actor, and make sure
+the stalled connection gets closed and redialed instead of hanging on:
+
+| Change | Why |
+|---|---|
+| Non-blocking per-peer send (`src/net.rs`, `try_send`) | Upstream awaited the 64-slot per-peer queue inline in the single gossip actor loop. A peer whose connection stopped moving data (QUIC keepalives still answered, so no idle timeout fired) froze the actor for every topic, then iroh-docs `LiveActor` (`gossip.join`), then every doc read. On 2026-12-28 this froze the netdoc on every node in the warren within 30 s |
+| Close the connection when that queue is full (`src/net.rs`) | Dropping messages alone would black-hole the peer, control messages included, for as long as keepalives held the connection up. Closing it ends the connection task, marks the peer disconnected, and the next message redials |
+| `WRITE_TIMEOUT` 10 s per frame, `OPEN_TIMEOUT` 15 s per stream open + header (`src/net/util.rs`) | `SendLoop` had no deadline, so a stalled stream parked it forever. A timeout fails the send loop, which closes the connection |
+| Either loop failing closes the connection (`connection_loop`) | Before, a failed send loop left the receive loop holding the connection open, so the peer was never written to or redialed again |
+| Stream headers read off the receive loop, bounded (`RecvLoop`) | A peer that opened a stream and never sent its header parked the receive loop for every topic on that connection |
+| Oversized message dropped, not fatal (`SendLoop::write_or_skip`) | `TooLarge` used to end the send loop with the connection still open (see the row above) |
 
 Test: `hop-core` `health::tests::warren_entries_from_a_fast_clock_within_ten_minutes_are_accepted`
 (runs in the workspace, unlike the vendored crate's own tests). Check upstream

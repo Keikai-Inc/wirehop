@@ -16,10 +16,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use ed25519_dalek::{Signature, SignatureError};
 use iroh_blobs::Hash;
-use n0_future::{
-    time::{Duration, SystemTime},
-    IterExt,
-};
+use n0_future::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 pub use crate::heads::AuthorHeads;
@@ -148,14 +145,23 @@ impl Subscribers {
         self.0.retain(|s| !same_channel(s, sender));
     }
     pub async fn send(&mut self, event: Event) {
-        self.0 = std::mem::take(&mut self.0)
-            .into_iter()
-            .map(async |tx| tx.send(event.clone()).await.ok().map(|_| tx))
-            .join_all()
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+        // hop patch: never await a bounded subscriber channel inside the single
+        // `sync-actor` OS thread. `LiveActor` subscribes with a bounded(1024)
+        // channel while also sending requests back into `sync-actor` — awaiting
+        // here creates an AB-BA deadlock whenever `LiveActor` stalls or lags.
+        // Drop the event for a full subscriber (retaining the subscription;
+        // set-reconciliation and hop's content-heal sweep catch up) and only
+        // evict closed subscribers.
+        self.0.retain(|tx| match tx.try_send(event.clone()) {
+            Ok(()) => true,
+            Err(async_channel::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    "iroh-docs replica subscriber channel full; dropping event to avoid deadlocking sync actor"
+                );
+                true
+            }
+            Err(async_channel::TrySendError::Closed(_)) => false,
+        });
     }
     pub fn len(&self) -> usize {
         self.0.len()

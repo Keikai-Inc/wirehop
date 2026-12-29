@@ -104,6 +104,21 @@ pub fn assess(host: Option<&HealthSnapshot>, agent: Option<&HealthSnapshot>, now
                 ),
             });
         }
+        if h.netdoc_healthy == Some(false) || h.netdoc_consecutive_timeouts > 0 {
+            let err = h.netdoc_last_error.as_deref().unwrap_or("actor unresponsive");
+            let since = if h.netdoc_last_ok_ms > 0 {
+                format!(" (last ok {} ago)", human_secs(ago(h.netdoc_last_ok_ms)))
+            } else {
+                String::new()
+            };
+            out.push(Problem {
+                component: "netdoc",
+                detail: format!(
+                    "warren netdoc stalled ({} consecutive timeout(s){since}): {err}",
+                    h.netdoc_consecutive_timeouts.max(1)
+                ),
+            });
+        }
     }
     if let Some(h) = host
         && h.netdoc_future_refused > 0
@@ -175,7 +190,7 @@ pub enum Remedy {
 /// The remedy for one problem (pure, for tests).
 pub fn remedy_for(p: &Problem) -> Remedy {
     match p.component {
-        "vpn" | "memory" => Remedy::RestartDaemon,
+        "vpn" | "memory" | "netdoc" => Remedy::RestartDaemon,
         "connection" if p.detail.starts_with("agent ") => Remedy::RestartAgent,
         "connection" => Remedy::RestartDaemon, // the daemon's own mux pool
         "clock" => Remedy::Advice("set this node's clock (enable NTP); restarting hop does not help"),
@@ -425,5 +440,23 @@ mod tests {
         let p = assess(None, Some(&a), 0);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].component, "connection");
+    }
+
+    #[test]
+    fn a_stalled_netdoc_is_flagged_and_restarts_daemon() {
+        let now = 1_790_000_000_000;
+        let h = HealthSnapshot {
+            netdoc_healthy: Some(false),
+            netdoc_consecutive_timeouts: 2,
+            netdoc_last_ok_ms: now - 65_000,
+            netdoc_last_error: Some("status probe timed out after 5s".into()),
+            ..Default::default()
+        };
+        let p = assess(Some(&h), None, now);
+        assert!(
+            p.iter().any(|p| p.component == "netdoc" && p.detail.contains("2 consecutive timeout(s)")),
+            "{p:?}"
+        );
+        assert_eq!(remedy_for(&p[0]), Remedy::RestartDaemon);
     }
 }

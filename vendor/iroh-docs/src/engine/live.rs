@@ -475,8 +475,22 @@ impl LiveActor {
             peer_ids.push(peer_id);
         }
 
-        // tell gossip to join
-        self.gossip.join(namespace, peer_ids.clone()).await?;
+        // tell gossip to join (hop patch: bounded so a stalled gossip actor
+        // cannot wedge LiveActor and cascade into all doc operations).
+        match n0_future::time::timeout(
+            n0_future::time::Duration::from_secs(5),
+            self.gossip.join(namespace, peer_ids.clone()),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                warn!(
+                    namespace = %namespace.fmt_short(),
+                    "gossip join timed out after 5s; continuing with direct sync"
+                );
+            }
+        }
 
         if !peer_ids.is_empty() {
             // trigger initial sync with initial peers
@@ -638,9 +652,18 @@ impl LiveActor {
             }
         };
         // TODO: We should debounce and merge these neighbor announcements likely.
-        self.gossip
-            .broadcast_neighbors(&namespace, msg.into())
-            .await;
+        if n0_future::time::timeout(
+            n0_future::time::Duration::from_secs(5),
+            self.gossip.broadcast_neighbors(&namespace, msg.into()),
+        )
+        .await
+        .is_err()
+        {
+            warn!(
+                namespace = %namespace.fmt_short(),
+                "gossip broadcast_neighbors timed out after 5s; dropping announcement"
+            );
+        }
     }
 
     async fn on_download_ready(
@@ -714,7 +737,18 @@ impl LiveActor {
                 if self.state.is_syncing(&namespace) {
                     let op = Op::Put(entry.clone());
                     let message = postcard::to_stdvec(&op)?.into();
-                    self.gossip.broadcast(&namespace, message).await;
+                    if n0_future::time::timeout(
+                        n0_future::time::Duration::from_secs(5),
+                        self.gossip.broadcast(&namespace, message),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        warn!(
+                            namespace = %namespace.fmt_short(),
+                            "gossip broadcast timed out after 5s; dropping Put broadcast"
+                        );
+                    }
                 }
             }
             crate::Event::RemoteInsert {
@@ -749,7 +783,22 @@ impl LiveActor {
         node: PublicKey,
         only_if_missing: bool,
     ) {
-        let entry_status = self.bao_store.blobs().status(hash).await;
+        let entry_status = match n0_future::time::timeout(
+            n0_future::time::Duration::from_secs(5),
+            self.bao_store.blobs().status(hash),
+        )
+        .await
+        {
+            Ok(status) => status,
+            Err(_) => {
+                warn!(
+                    hash = %hash.fmt_short(),
+                    "LiveActor blob status check timed out after 5s; deferring hash"
+                );
+                self.missing_hashes.insert(hash);
+                return;
+            }
+        };
         if matches!(entry_status, Ok(BlobStatus::Complete { .. })) {
             self.missing_hashes.remove(&hash);
             return;

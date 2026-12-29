@@ -198,6 +198,76 @@ fn record_unauthorized(remote_id: &PublicKey) {
     );
 }
 
+/// Maximum time authentication waits on a `netdoc` read before falling back to
+/// the last-known revocation set and local `peers.json`. Before this bound, a
+/// stalled netdoc actor made every login wait out the 20 s handshake deadline
+/// (2026-12-28 incident).
+const NETDOC_AUTH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum time best-effort `netdoc` writes during invite redemption may wait.
+const NETDOC_AUTH_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether `node_id` is revoked, bounded by [`NETDOC_AUTH_READ_TIMEOUT`]. When
+/// the doc read fails or times out, the answer comes from the netdoc's
+/// last-known revocation set (refreshed every 20 s), so a stall does not let a
+/// revoked peer back in. Only when no revocation read has ever succeeded in
+/// this process does it fall back to "not revoked", the same answer a doc error
+/// always gave, leaving `peers.json` as the local authority.
+async fn netdoc_is_revoked_bounded(
+    nd: &crate::netdoc::NetDoc,
+    node_id: &str,
+    short: &str,
+) -> bool {
+    let fallback = |why: &str| match nd.is_revoked_cached(node_id) {
+        Some(revoked) => {
+            tracing::warn!(
+                "netdoc: is_revoked check for {short} {why}; using last-known revocation state ({})",
+                if revoked { "revoked" } else { "not revoked" }
+            );
+            revoked
+        }
+        None => {
+            tracing::warn!(
+                "netdoc: is_revoked check for {short} {why} and no revocation state is cached yet; \
+                 falling back to local peers.json"
+            );
+            false
+        }
+    };
+    match tokio::time::timeout(NETDOC_AUTH_READ_TIMEOUT, nd.is_revoked(node_id)).await {
+        Ok(Ok(revoked)) => revoked,
+        Ok(Err(e)) => {
+            tracing::debug!("netdoc: is_revoked check for {short} failed: {e:#}");
+            fallback("failed")
+        }
+        Err(_) => {
+            crate::health::note_netdoc_timeout("auth is_revoked timed out");
+            fallback(&format!("timed out after {}s", NETDOC_AUTH_READ_TIMEOUT.as_secs()))
+        }
+    }
+}
+
+async fn netdoc_get_peer_bounded(
+    nd: &crate::netdoc::NetDoc,
+    node_id: &str,
+    short: &str,
+) -> Option<crate::config::Peer> {
+    match tokio::time::timeout(NETDOC_AUTH_READ_TIMEOUT, nd.get_peer(node_id)).await {
+        Ok(Ok(peer)) => peer,
+        Ok(Err(e)) => {
+            tracing::debug!("netdoc: get_peer lookup for {short} failed: {e:#}");
+            None
+        }
+        Err(_) => {
+            crate::health::note_netdoc_timeout("auth get_peer timed out");
+            tracing::warn!(
+                "netdoc: get_peer lookup for {short} timed out after {}s",
+                NETDOC_AUTH_READ_TIMEOUT.as_secs()
+            );
+            None
+        }
+    }
+}
+
 /// Host-side: authenticate an incoming connection.
 ///
 /// Reads the first message from the client. If it's an `AuthResponse` (invite flow),
@@ -282,20 +352,35 @@ pub async fn authenticate_client(
                 // the authorization order above), so without this the re-invited
                 // peer lands in peers.json, reports "authorized", and is then
                 // rejected on every single connection it opens.
+                let remote_hex = remote_id.to_string();
+                let remote_short = remote_id.fmt_short().to_string();
                 if let Some(nd) = netdoc
-                    && nd.is_revoked(&remote_id.to_string()).await.unwrap_or(false)
+                    && netdoc_is_revoked_bounded(nd, &remote_hex, &remote_short).await
                 {
-                    match nd.clear_revocation(&remote_id.to_string()).await {
-                        Ok(()) => tracing::info!(
+                    match tokio::time::timeout(
+                        NETDOC_AUTH_WRITE_TIMEOUT,
+                        nd.clear_revocation(&remote_hex),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => tracing::info!(
                             "Cleared revocation for {} — re-admitted by invite",
-                            remote_id.fmt_short()
+                            remote_short
                         ),
                         // Keep going: peers.json still authorizes on a host whose
                         // doc write failed, and the next redemption retries.
-                        Err(e) => tracing::warn!(
+                        Ok(Err(e)) => tracing::warn!(
                             "netdoc: clearing revocation for {} failed: {e:#}",
-                            remote_id.fmt_short()
+                            remote_short
                         ),
+                        Err(_) => {
+                            crate::health::note_netdoc_timeout("auth clear_revocation timed out");
+                            tracing::warn!(
+                                "netdoc: clearing revocation for {} timed out after {}s",
+                                remote_short,
+                                NETDOC_AUTH_WRITE_TIMEOUT.as_secs()
+                            );
+                        }
                     }
                 }
 
@@ -304,10 +389,20 @@ pub async fn authenticate_client(
                 // member's vIP (`peer/N.vip`, the addr→owner authority the data
                 // plane resolves endpoints by — #3b). Never fail auth on a doc error.
                 if let Some(nd) = netdoc
-                    && let Some(entry) = peers.peers.iter().find(|p| p.node_id == remote_id.to_string())
-                    && let Err(e) = nd.admit_peer(entry).await
+                    && let Some(entry) = peers.peers.iter().find(|p| p.node_id == remote_hex)
                 {
-                    tracing::warn!("netdoc: failed to mirror invited peer: {e:#}");
+                    match tokio::time::timeout(NETDOC_AUTH_WRITE_TIMEOUT, nd.admit_peer(entry)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::warn!("netdoc: failed to mirror invited peer: {e:#}"),
+                        Err(_) => {
+                            crate::health::note_netdoc_timeout("auth admit_peer timed out");
+                            tracing::warn!(
+                                "netdoc: mirroring invited peer {} timed out after {}s",
+                                remote_short,
+                                NETDOC_AUTH_WRITE_TIMEOUT.as_secs()
+                            );
+                        }
+                    }
                 }
 
                 // Tell the client it is authorized, and (hop/4) what the
@@ -370,13 +465,15 @@ pub async fn authenticate_client(
             //   1. peers.json authorizes -> allow (trusted local truth).
             //   2. otherwise consult the replicated doc: revoked -> reject;
             //      present -> allow (federated / inviter-offline peer); else reject.
+            let remote_hex = remote_id.to_string();
+            let remote_short = remote_id.fmt_short().to_string();
             if let Some(nd) = netdoc
-                && nd.is_revoked(&remote_id.to_string()).await.unwrap_or(false)
+                && netdoc_is_revoked_bounded(nd, &remote_hex, &remote_short).await
             {
                 proto::write_message(send, &HostMessage::AuthResult { authorized: false }).await?;
                 tracing::warn!(
                     "Peer {} rejected: revoked in network document (overrides local entry)",
-                    remote_id.fmt_short()
+                    remote_short
                 );
                 crate::audit::record(
                     crate::audit::AuditEvent::new(
@@ -384,7 +481,7 @@ pub async fn authenticate_client(
                         "connection.rejected",
                         crate::audit::AuditOutcome::Deny,
                     )
-                    .actor(remote_id.to_string())
+                    .actor(remote_hex)
                     .detail("revoked in network document"),
                 );
                 return Ok((AuthOutcome::Rejected, None));
@@ -402,17 +499,13 @@ pub async fn authenticate_client(
                         "connection.authorized",
                         crate::audit::AuditOutcome::Allow,
                     )
-                    .actor(remote_id.to_string())
+                    .actor(remote_hex)
                     .user_opt(username.as_deref()),
                 );
                 Ok((AuthOutcome::Authorized { username, role, sandbox }, Some(msg)))
             } else if let Some(nd) = netdoc {
-                let remote_hex = remote_id.to_string();
-                if nd.is_revoked(&remote_hex).await.unwrap_or(false) {
-                    proto::write_message(send, &HostMessage::AuthResult { authorized: false }).await?;
-                    tracing::warn!("Revoked peer {} rejected (netdoc)", remote_id.fmt_short());
-                    Ok((AuthOutcome::Rejected, None))
-                } else if let Some(dp) = nd.get_peer(&remote_hex).await.ok().flatten() {
+                // Note: revocation was already checked above (bounded).
+                if let Some(dp) = netdoc_get_peer_bounded(nd, &remote_hex, &remote_short).await {
                     tracing::info!("Authorized peer {} via netdoc replica", remote_id.fmt_short());
                     crate::audit::record(
                         crate::audit::AuditEvent::new(

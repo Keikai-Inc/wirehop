@@ -1124,6 +1124,10 @@ async fn cmd_host(secret_key: iroh::SecretKey, config_dir: &std::path::Path, qui
                     // a reboot) does not. Actively re-establish sync with the
                     // warren's known peers so a rebooted node reconverges instead
                     // of running on a stale snapshot, and keep it converged.
+                    // Liveness watchdog first, so it is running even if the
+                    // resume below stalls: probe the netdoc actors every 30 s and
+                    // self-restart (preserving PTY sessions) if they stay wedged.
+                    net.spawn_liveness_watchdog();
                     match net.resume_sync().await {
                         Ok(n) if n > 0 => tracing::info!("netdoc: resumed warren sync with {n} peer(s)"),
                         Ok(_) => {}
@@ -1152,35 +1156,48 @@ async fn cmd_host(secret_key: iroh::SecretKey, config_dir: &std::path::Path, qui
                                 tokio::time::interval(std::time::Duration::from_secs(secs));
                             loop {
                                 tick.tick().await;
-                                // Roster hygiene (G25): backfill any unnamed `peer-XXXX`
-                                // entry with the member's real hostname once its
-                                // self-registered `name/` has replicated (idempotent),
-                                // and — if an auto-evict TTL is configured — prune
-                                // members not seen for that long (founder only; a
-                                // non-anchor's revocations don't validate).
-                                net_snap.backfill_peer_names().await;
-                                if let Some(ttl) =
-                                    hop_core::config::HostConfig::load(&cfg_snap)
-                                        .ok()
-                                        .and_then(|c| c.prune_after_secs)
-                                    && ttl > 0
-                                {
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_secs())
-                                        .unwrap_or(0);
-                                    let pruned = net_snap
-                                        .prune_stale_members(&cfg_snap, ttl, now)
-                                        .await;
-                                    if !pruned.is_empty() {
-                                        tracing::info!(
-                                            "roster auto-evict: pruned {} stale member(s)",
-                                            pruned.len()
-                                        );
+                                let snap_work = async {
+                                    // Roster hygiene (G25): backfill any unnamed `peer-XXXX`
+                                    // entry with the member's real hostname once its
+                                    // self-registered `name/` has replicated (idempotent),
+                                    // and — if an auto-evict TTL is configured — prune
+                                    // members not seen for that long (founder only; a
+                                    // non-anchor's revocations don't validate).
+                                    net_snap.backfill_peer_names().await;
+                                    if let Some(ttl) =
+                                        hop_core::config::HostConfig::load(&cfg_snap)
+                                            .ok()
+                                            .and_then(|c| c.prune_after_secs)
+                                        && ttl > 0
+                                    {
+                                        let now = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0);
+                                        let pruned = net_snap
+                                            .prune_stale_members(&cfg_snap, ttl, now)
+                                            .await;
+                                        if !pruned.is_empty() {
+                                            tracing::info!(
+                                                "roster auto-evict: pruned {} stale member(s)",
+                                                pruned.len()
+                                            );
+                                        }
                                     }
+                                    hop_core::fleet::export_warren_snapshot(net_snap.as_ref(), &cfg_snap)
+                                        .await;
+                                };
+                                if tokio::time::timeout(std::time::Duration::from_secs(20), snap_work)
+                                    .await
+                                    .is_err()
+                                {
+                                    hop_core::health::note_netdoc_timeout(
+                                        "warren snapshot / backfill tick timed out",
+                                    );
+                                    tracing::warn!(
+                                        "netdoc: warren snapshot tick timed out after 20s; will retry next interval"
+                                    );
                                 }
-                                hop_core::fleet::export_warren_snapshot(net_snap.as_ref(), &cfg_snap)
-                                    .await;
                             }
                         });
                     }
@@ -1647,7 +1664,12 @@ async fn cmd_host(secret_key: iroh::SecretKey, config_dir: &std::path::Path, qui
         && !hop_core::vpn::resolver::auto_resolver_disabled()
         && let Some(nd) = netdoc_cell.get()
     {
-        let domain = nd.network_domain().await;
+        let domain = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            nd.network_domain(),
+        )
+        .await
+        .unwrap_or_else(|_| "hop".to_string());
         if let Err(e) = hop_core::vpn::resolver::remove(&domain) {
             tracing::warn!("vpn: reverting automatic DNS config failed: {e:#}");
         }
@@ -1857,8 +1879,10 @@ async fn handle_incoming_inner(
 
     // First bi-stream: full authentication — bounded (see APP_HANDSHAKE_DEADLINE).
     let auth_started = std::time::Instant::now();
+    let stream_accepted = std::sync::atomic::AtomicBool::new(false);
     let authed = tokio::time::timeout(APP_HANDSHAKE_DEADLINE, async {
         let (mut send, mut recv) = conn.accept_bi().await?;
+        stream_accepted.store(true, std::sync::atomic::Ordering::Relaxed);
         tracing::debug!("First bi-stream accepted from {}", remote_id.fmt_short());
         let netdoc_ref = netdoc.get().map(|arc| arc.as_ref());
         let result = auth::authenticate_client(
@@ -1878,12 +1902,21 @@ async fn handle_incoming_inner(
         Ok(Err(e)) => return Err(e),
         Err(_) => {
             net::health::note_inbound_timed_out();
-            tracing::warn!(
-                "Peer {} completed the QUIC handshake but sent no auth within {}s; closing \
-                 (the client is probably reusing a pooled connection whose path is dead)",
-                remote_id.fmt_short(),
-                APP_HANDSHAKE_DEADLINE.as_secs()
-            );
+            if stream_accepted.load(std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    "Peer {} opened auth stream but authentication did not complete within {}s; closing \
+                     (host-side auth/netdoc stall or slow client)",
+                    remote_id.fmt_short(),
+                    APP_HANDSHAKE_DEADLINE.as_secs()
+                );
+            } else {
+                tracing::warn!(
+                    "Peer {} completed the QUIC handshake but sent no auth within {}s; closing \
+                     (the client is probably reusing a pooled connection whose path is dead)",
+                    remote_id.fmt_short(),
+                    APP_HANDSHAKE_DEADLINE.as_secs()
+                );
+            }
             return Ok(());
         }
     };

@@ -33,6 +33,11 @@ struct Registry {
     vpn_ladder: Option<String>,
     /// (Unix ms, resident bytes), oldest first; at most `RSS_SAMPLES`.
     rss: std::collections::VecDeque<(u64, u64)>,
+    netdoc_healthy: Option<bool>,
+    netdoc_consecutive_timeouts: u32,
+    netdoc_timeouts_total: u64,
+    netdoc_last_ok_ms: u64,
+    netdoc_last_error: Option<String>,
 }
 
 /// 24 h of 5-minute resident-memory samples.
@@ -106,6 +111,23 @@ pub struct HealthSnapshot {
     pub netdoc_future_max_lead_secs: u64,
     #[serde(default)]
     pub netdoc_future_last_ms: u64,
+    /// Netdoc actor liveness: `Some(true)` once the watchdog (or a call) has
+    /// succeeded, `Some(false)` while consecutive timeouts are active, `None`
+    /// if netdoc has not been checked yet.
+    #[serde(default)]
+    pub netdoc_healthy: Option<bool>,
+    /// Consecutive netdoc liveness timeouts (resets to 0 on any successful probe).
+    #[serde(default)]
+    pub netdoc_consecutive_timeouts: u32,
+    /// Total netdoc timeouts observed since worker start (watchdog + auth/loops).
+    #[serde(default)]
+    pub netdoc_timeouts_total: u64,
+    /// Unix ms of the last successful netdoc liveness probe (0 = never).
+    #[serde(default)]
+    pub netdoc_last_ok_ms: u64,
+    /// Description of the most recent netdoc timeout/error while unhealthy.
+    #[serde(default)]
+    pub netdoc_last_error: Option<String>,
 }
 
 /// One peer in the last VPN probe round.
@@ -249,6 +271,33 @@ pub fn note_vpn_ladder(state: String) {
     reg.vpn_ladder = Some(state);
 }
 
+/// Record a successful netdoc liveness check. Resets the consecutive-timeout
+/// streak and logs recovery if netdoc was previously stalled.
+pub fn note_netdoc_ok() {
+    let mut reg = HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.netdoc_consecutive_timeouts > 0 {
+        tracing::info!(
+            "netdoc: actor responsive again after {} timeout(s)",
+            reg.netdoc_consecutive_timeouts
+        );
+    }
+    reg.netdoc_healthy = Some(true);
+    reg.netdoc_consecutive_timeouts = 0;
+    reg.netdoc_last_ok_ms = now_ms();
+    reg.netdoc_last_error = None;
+}
+
+/// Record a netdoc timeout/stall (watchdog probe or bounded caller fallback).
+/// Returns the new consecutive-timeout count.
+pub fn note_netdoc_timeout(context: &str) -> u32 {
+    let mut reg = HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    reg.netdoc_healthy = Some(false);
+    reg.netdoc_consecutive_timeouts = reg.netdoc_consecutive_timeouts.saturating_add(1);
+    reg.netdoc_timeouts_total = reg.netdoc_timeouts_total.saturating_add(1);
+    reg.netdoc_last_error = Some(context.to_string());
+    reg.netdoc_consecutive_timeouts
+}
+
 /// Test-only fault: while the file named by `HOP_FAULT_VPN_WEDGE_FILE` exists,
 /// this node's outbound VPN dials fail — "this node's VPN endpoint is broken,
 /// its host endpoint fine", the 2026-10-12 member. The worker deletes the file
@@ -377,6 +426,11 @@ pub fn snapshot() -> HealthSnapshot {
         netdoc_future_max_lead_secs: iroh_docs::REJECTED_MAX_LEAD_MICROS.load(std::sync::atomic::Ordering::Relaxed)
             / 1_000_000,
         netdoc_future_last_ms: iroh_docs::REJECTED_LAST_AT_MICROS.load(std::sync::atomic::Ordering::Relaxed) / 1000,
+        netdoc_healthy: reg.netdoc_healthy,
+        netdoc_consecutive_timeouts: reg.netdoc_consecutive_timeouts,
+        netdoc_timeouts_total: reg.netdoc_timeouts_total,
+        netdoc_last_ok_ms: reg.netdoc_last_ok_ms,
+        netdoc_last_error: reg.netdoc_last_error.clone(),
     }
 }
 
@@ -484,5 +538,23 @@ mod tests {
         let newer: HealthSnapshot =
             serde_json::from_str(r#"{"vpn_dial_ok":1,"agent_conns":{}}"#).unwrap();
         assert_eq!(newer.vpn_dial_ok, 1);
+    }
+
+    #[test]
+    fn netdoc_health_tracks_timeouts_and_recovery() {
+        let s1 = note_netdoc_timeout("test timeout 1");
+        assert!(s1 >= 1);
+        let snap = snapshot();
+        assert_eq!(snap.netdoc_healthy, Some(false));
+        assert!(snap.netdoc_consecutive_timeouts >= 1);
+        assert!(snap.netdoc_timeouts_total >= 1);
+        assert_eq!(snap.netdoc_last_error.as_deref(), Some("test timeout 1"));
+
+        note_netdoc_ok();
+        let snap = snapshot();
+        assert_eq!(snap.netdoc_healthy, Some(true));
+        assert_eq!(snap.netdoc_consecutive_timeouts, 0);
+        assert!(snap.netdoc_last_ok_ms > 0);
+        assert!(snap.netdoc_last_error.is_none());
     }
 }
